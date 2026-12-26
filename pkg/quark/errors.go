@@ -1,9 +1,11 @@
 package quark
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 )
 
@@ -91,6 +93,88 @@ func (e *APIError) Is(target error) bool {
 
 func (e *APIError) Temporary() bool {
 	return e.HTTPStatus == http.StatusTooManyRequests || e.HTTPStatus >= 500
+}
+
+// SessionValidationError describes a syntactically successful Drive response
+// that still did not contain a usable directory list. It carries only numeric
+// envelope fields, the server message, and the *shape/keys* of data, never
+// response values or credentials.
+type SessionValidationError struct {
+	HTTPStatus int
+	Status     int
+	Code       int
+	Message    string
+	DataShape  string
+}
+
+func (e *SessionValidationError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "drive validation unusable response (HTTP %d, status=%d, code=%d, data=%s)", e.HTTPStatus, e.Status, e.Code, e.DataShape)
+	if e.Message != "" {
+		b.WriteString(", message=")
+		b.WriteString(e.Message)
+	}
+	return b.String()
+}
+
+func validationDataShape(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "absent"
+	}
+	if trimmed == "null" {
+		return "null"
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) == nil {
+		keys := make([]string, 0, len(object))
+		for key := range object {
+			if len(key) == 0 || len(key) > 48 {
+				continue
+			}
+			safe := true
+			for _, r := range key {
+				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+					continue
+				}
+				safe = false
+				break
+			}
+			if safe {
+				keys = append(keys, key)
+			}
+		}
+		sort.Strings(keys)
+		if len(keys) == 0 {
+			return "object(no named fields)"
+		}
+		if len(keys) > 12 {
+			return "object(" + strings.Join(keys[:12], ",") + ",...)"
+		}
+		return "object(" + strings.Join(keys, ",") + ")"
+	}
+	var array []json.RawMessage
+	if json.Unmarshal(raw, &array) == nil {
+		return fmt.Sprintf("array(%d)", len(array))
+	}
+	return fmt.Sprintf("non-container(%d bytes)", len(raw))
+}
+
+func newSessionValidationError(env *envelope, data string) *SessionValidationError {
+	message := env.Message
+	if message == "" {
+		message = env.Msg
+	}
+	return &SessionValidationError{
+		HTTPStatus: env.HTTPStatus,
+		Status:     env.Status,
+		Code:       env.Code,
+		Message:    trimForError(message, 180),
+		DataShape:  data,
+	}
 }
 
 func trimForError(s string, limit int) string {

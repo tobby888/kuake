@@ -323,14 +323,23 @@ func hostMayReceiveCookies(host string) bool {
 }
 
 func (c *Client) dataHeaders(req *http.Request, withCookies bool) {
-	req.Header.Set("Referer", "https://pan.quark.cn/")
-	req.Header.Set("Origin", "https://pan.quark.cn")
-	req.Header.Set("User-Agent", c.opts.UserAgent)
+	if withCookies && c.profile.rendererHeaders {
+		// First-party renderer-style request: same browser envelope as
+		// setAPIHeaders, without the historical Origin/Referer pair.
+		c.setAPIHeaders(req, false)
+	} else {
+		req.Header.Set("Referer", "https://pan.quark.cn/")
+		req.Header.Set("Origin", "https://pan.quark.cn")
+		req.Header.Set("User-Agent", c.opts.UserAgent)
+	}
 	req.Header.Set("Cache-Control", downloadNoStoreCacheControl)
 	if withCookies {
 		if cookie := c.store.Header(); cookie != "" {
 			req.Header.Set("Cookie", cookie)
 		}
+		// The official renderer adds these account-bound WSG headers to
+		// first-party quark.cn requests. OSS/CDN credentials are separate.
+		c.setNativeAuthHeaders(req)
 	}
 }
 

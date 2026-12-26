@@ -100,19 +100,31 @@ func (m *model) beginLogin(kind loginKind, raw string) tea.Cmd {
 					return
 				}
 				raw, result.name = s.Cookie, s.Nickname
+				opts.NativeAuth = s.NativeAuth
 			}
 		}
 		store := quark.NewCookieStore(raw)
 		c := quark.NewClient(store, opts)
 		if kind == scan {
-			acc, err := c.LoginWithQR(loginCtx, quark.LoginHooks{
+			hooks := quark.LoginHooks{
 				OnQRCode: func(url string) error { send(authMsg{qr: url, status: "请用夸克 App 扫码"}); return ctx.Err() },
 				OnStatus: func(status quark.QRStatus, message string) {
 					if status != quark.QRFailed {
 						send(authMsg{status: message})
 					}
 				},
-			})
+			}
+			var acc quark.AccountInfo
+			var err error
+			// Production macOS uses the installed official client as an
+			// isolated native signing/account bridge. Custom gateways and unit
+			// test fixtures remain on the public CAS protocol.
+			preferOfficial := strings.TrimSpace(os.Getenv("QUARKDAV_QR_MODE")) != "public"
+			if preferOfficial && quark.OfficialLoginAvailable() && opts.AuthBaseURL == "" && opts.PanBaseURL == "" && opts.DriveBaseURL == "" {
+				acc, err = c.LoginWithOfficialQR(loginCtx, hooks)
+			} else {
+				acc, err = c.LoginWithQR(loginCtx, hooks)
+			}
 			result.err, result.name = err, acc.Nickname
 		} else if store.Header() == "" {
 			result.err = quark.ErrAuthExpired
@@ -161,8 +173,27 @@ func (m *model) handleLogin(v authMsg) tea.Cmd {
 	m.cancelLogin()
 	if v.err != nil {
 		label := "登录失败 · " + reason(v.err)
+		var loginErr *quark.LoginError
+		if errors.As(v.err, &loginErr) && loginErr.Stage == quark.LoginStageCookie && loginErr.Message != "" {
+			// The structured diagnostic contains names and numeric statuses
+			// only. Save it so the TUI's single-line width cannot hide the
+			// native account/cookie facts needed to finish the bridge.
+			_, _ = quark.SaveLoginDiagnostic(loginErr.Message)
+		} else if errors.As(v.err, &loginErr) && loginErr.Stage == quark.LoginStageNativeValidation && loginErr.Err != nil {
+			// Validation errors are built from numeric envelope fields, the
+			// response data shape and the server message; request headers and
+			// credentials are never included. Keep the full line on disk too.
+			diagnostic := "stage=native_session_validation; " + loginErr.Err.Error()
+			if loginErr.Message != "" {
+				diagnostic += " | " + loginErr.Message
+			}
+			_, _ = quark.SaveLoginDiagnostic(diagnostic)
+		}
 		if errors.Is(v.err, os.ErrNotExist) {
 			label = "未找到会话，按 Enter 开始扫码"
+		}
+		if v.client != nil {
+			v.client.Close()
 		}
 		m.say(label, true)
 		return nil
@@ -174,6 +205,9 @@ func (m *model) handleLogin(v authMsg) tea.Cmd {
 		m.client.Store().SetOnChange(nil)
 	}
 	m.persistence = nil
+	if m.client != nil && m.client != v.client {
+		m.client.Close()
+	}
 	m.client, m.name = v.client, clean(v.name)
 	if m.name == "" {
 		m.name = "夸克用户"
@@ -185,7 +219,7 @@ func (m *model) handleLogin(v authMsg) tea.Cmd {
 		save := func() {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			if w.active && quark.SaveSession(session, store, name) != nil {
+			if w.active && quark.SaveSessionWithNativeAuth(session, store, name, v.client.NativeAuth()) != nil {
 				w.failed.Store(true)
 			}
 		}

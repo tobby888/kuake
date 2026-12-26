@@ -14,8 +14,6 @@ import (
 )
 
 const (
-	qrClientID      = "532"
-	qrVersion       = "1.2"
 	qrStatusSuccess = 2000000
 	qrStatusWaiting = 50004001
 	qrStatusExpired = 50004002
@@ -51,6 +49,9 @@ type QRPoll struct {
 	Status  QRStatus
 	Message string
 	ticket  string
+	// statusCode is the numeric CAS status for an unrecognised failure. It is
+	// safe to surface for diagnostics; the ticket never is.
+	statusCode int64
 }
 
 // AccountInfo is the public profile returned after login.
@@ -58,6 +59,10 @@ type AccountInfo struct {
 	Nickname  string `json:"nickname,omitempty"`
 	UserID    string `json:"user_id,omitempty"`
 	AvatarURL string `json:"avatar_url,omitempty"`
+	// NativeAuth is populated only by LoginWithOfficialQR. Callers that
+	// persist the session must use SaveSessionWithNativeAuth; it is never
+	// printed or serialized as part of account profile JSON.
+	NativeAuth *NativeAuth `json:"-"`
 }
 
 // LoginHooks control terminal/UI integration for LoginWithQR.
@@ -73,6 +78,79 @@ type LoginHooks struct {
 	MaxQRRefresh int
 }
 
+// LoginStage identifies the boundary at which the QR login failed. It lets
+// frontends distinguish "the phone confirmed, but the desktop session was not
+// issued" from a network error or an unconfirmed code.
+type LoginStage string
+
+const (
+	LoginStageToken      LoginStage = "qr_token"
+	LoginStagePoll       LoginStage = "qr_poll"
+	LoginStageStatus     LoginStage = "qr_status"
+	LoginStageExchange   LoginStage = "ticket_exchange"
+	LoginStageAccount    LoginStage = "account_profile"
+	LoginStageValidation LoginStage = "session_validation"
+	LoginStageCookie     LoginStage = "session_cookie"
+	// LoginStageOfficialBridge is the isolated official macOS client used as
+	// the native signing/account bridge. It is never reported by the public
+	// CAS flow or on non-darwin systems.
+	LoginStageOfficialBridge LoginStage = "official_bridge"
+	// LoginStageNativeValidation means the official bridge confirmed login and
+	// exported its session cookies, but a subsequent plain Go Drive request
+	// was still rejected. It is distinct from public-CAS validation so the UI
+	// can tell whether the native exchange itself produced a session.
+	LoginStageNativeValidation LoginStage = "native_session_validation"
+)
+
+// ErrOfficialLoginUnavailable means the native-account bridge cannot be used
+// on this host/profile. Callers may fall back to the public CAS flow.
+var ErrOfficialLoginUnavailable = errors.New("quark: official native login bridge unavailable")
+
+// LoginError is a sanitized, stage-tagged login failure. It never stores the
+// QR token, service ticket, ticket-bearing URL, or Cookie. The underlying
+// transport/API error remains available through errors.Unwrap/As.
+type LoginError struct {
+	Stage      LoginStage
+	Status     int64
+	Code       int
+	HTTPStatus int
+	Message    string
+	Err        error
+}
+
+func (e *LoginError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	var b strings.Builder
+	b.WriteString("quark login")
+	if e.Stage != "" {
+		b.WriteString(" [")
+		b.WriteString(string(e.Stage))
+		b.WriteByte(']')
+	}
+	if e.HTTPStatus != 0 {
+		fmt.Fprintf(&b, ": HTTP %d", e.HTTPStatus)
+	}
+	if e.Status != 0 {
+		fmt.Fprintf(&b, ": status=%d", e.Status)
+	}
+	if e.Code != 0 {
+		fmt.Fprintf(&b, ": code=%d", e.Code)
+	}
+	if e.Message != "" {
+		b.WriteString(": ")
+		b.WriteString(e.Message)
+	}
+	if e.Err != nil {
+		b.WriteString(": ")
+		b.WriteString(e.Err.Error())
+	}
+	return b.String()
+}
+
+func (e *LoginError) Unwrap() error { return e.Err }
+
 func newUUIDv4() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -87,8 +165,10 @@ type qrCASResponse struct {
 	Status  int64  `json:"status"`
 	Message string `json:"message"`
 	Data    struct {
+		TraceID string `json:"__trace_id__"`
 		Members struct {
 			Token         string `json:"token"`
+			TraceID       string `json:"__trace_id__"`
 			ServiceTicket string `json:"service_ticket"`
 		} `json:"members"`
 	} `json:"data"`
@@ -108,7 +188,7 @@ func (c *Client) casGET(ctx context.Context, endpoint string, q url.Values) ([]b
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	resp, err := c.loginClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("quark login service: %w", err)
+		return nil, fmt.Errorf("quark login service: %w", stripURLFromTransportError(err))
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxLoginBody))
 	_ = resp.Body.Close()
@@ -121,6 +201,17 @@ func (c *Client) casGET(ctx context.Context, endpoint string, q url.Values) ([]b
 	return body, nil
 }
 
+// stripURLFromTransportError removes net/url's *url.Error wrapper. Login URLs
+// carry the one-time QR token or service ticket in their query string, so the
+// default error text would otherwise leak a credential to terminal logs.
+func stripURLFromTransportError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s request: %w", urlErr.Op, urlErr.Err)
+	}
+	return err
+}
+
 // StartQRLogin requests a fresh QR login token and returns the scannable URL.
 // Cookies set by the CAS service (for example _UP_SESSION) are retained by the
 // client's CookieStore and sent on the subsequent poll automatically.
@@ -130,17 +221,17 @@ func (c *Client) StartQRLogin(ctx context.Context) (*QRLogin, error) {
 		return nil, fmt.Errorf("generate login request id: %w", err)
 	}
 	q := url.Values{
-		"client_id":  {qrClientID},
+		"client_id":  {c.profile.qrClientID},
 		"v":          {qrVersion},
 		"request_id": {requestID},
 	}
 	body, err := c.casGET(ctx, "/cas/ajax/getTokenForQrcodeLogin", q)
 	if err != nil {
-		return nil, err
+		return nil, &LoginError{Stage: LoginStageToken, Err: err}
 	}
 	var parsed qrCASResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode QR token response: %w", err)
+		return nil, &LoginError{Stage: LoginStageToken, Err: fmt.Errorf("decode QR token response: %w", err)}
 	}
 	token := strings.TrimSpace(parsed.Data.Members.Token)
 	if parsed.Status != qrStatusSuccess || token == "" {
@@ -148,16 +239,32 @@ func (c *Client) StartQRLogin(ctx context.Context) (*QRLogin, error) {
 		if msg == "" {
 			msg = fmt.Sprintf("status=%d", parsed.Status)
 		}
-		return nil, fmt.Errorf("get QR login token failed: %s", msg)
+		return nil, &LoginError{Stage: LoginStageToken, Status: parsed.Status, Message: msg}
 	}
-	qrParams := url.Values{
-		"token":        {token},
-		"client_id":    {qrClientID},
-		"ssb":          {"weblogin"},
-		"uc_param_str": {""},
-		"uc_biz_str":   {"S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0"},
+	qrParams := url.Values{"uc_param_str": {""}, "token": {token}}
+	if c.profile.qrLegacy {
+		qrParams.Set("client_id", c.profile.qrClientID)
+		qrParams.Set("ssb", "weblogin")
+		qrParams.Set("uc_biz_str", qrBizString)
+	} else {
+		// The official macOS renderer obtains client_id=640, the scan URL and
+		// tid=<trace id> from its native account bridge, then adds platform.
+		// The public CAS endpoint returns the same token without a native
+		// __trace_id__. In that case use a local 16-hex correlation id so the
+		// QR has the same shape; an official response's trace id wins.
+		traceID := strings.TrimSpace(parsed.Data.TraceID)
+		if traceID == "" {
+			traceID = strings.TrimSpace(parsed.Data.Members.TraceID)
+		}
+		if traceID == "" {
+			traceID = strings.ReplaceAll(requestID, "-", "")[:16]
+		}
+		qrParams.Set("tid", traceID)
+		qrParams.Set("client_id", c.profile.qrClientID)
+		qrParams.Set("uc_biz_str", qrBizString)
+		qrParams.Set("platform", c.profile.qrPlatform)
 	}
-	qrURL := "https://su.quark.cn/4_eMHBJ?" + qrParams.Encode()
+	qrURL := c.profile.qrURL + "?" + qrParams.Encode()
 	return &QRLogin{URL: qrURL, requestID: requestID, token: token}, nil
 }
 
@@ -167,25 +274,25 @@ func (c *Client) PollQRLogin(ctx context.Context, qr *QRLogin) (*QRPoll, error) 
 		return nil, errors.New("invalid QR login session")
 	}
 	q := url.Values{
-		"client_id":  {qrClientID},
+		"client_id":  {c.profile.qrClientID},
 		"v":          {qrVersion},
 		"request_id": {qr.requestID},
 		"token":      {qr.token},
 	}
 	body, err := c.casGET(ctx, "/cas/ajax/getServiceTicketByQrcodeToken", q)
 	if err != nil {
-		return nil, err
+		return nil, &LoginError{Stage: LoginStagePoll, Err: err}
 	}
 	var parsed qrCASResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode QR poll response: %w", err)
+		return nil, &LoginError{Stage: LoginStagePoll, Err: fmt.Errorf("decode QR poll response: %w", err)}
 	}
 	msg := trimForError(parsed.Message, 200)
 	switch parsed.Status {
 	case qrStatusSuccess:
 		ticket := strings.TrimSpace(parsed.Data.Members.ServiceTicket)
 		if ticket == "" {
-			return nil, errors.New("QR login confirmed but service_ticket is missing")
+			return nil, &LoginError{Stage: LoginStagePoll, Status: parsed.Status, Err: errors.New("QR login confirmed but service_ticket is missing")}
 		}
 		return &QRPoll{Status: QRConfirmed, Message: msg, ticket: ticket}, nil
 	case qrStatusWaiting:
@@ -212,7 +319,7 @@ func (c *Client) PollQRLogin(ctx context.Context, qr *QRLogin) (*QRPoll, error) 
 		if msg == "" {
 			msg = fmt.Sprintf("status=%d", parsed.Status)
 		}
-		return &QRPoll{Status: QRFailed, Message: msg}, nil
+		return &QRPoll{Status: QRFailed, Message: msg, statusCode: parsed.Status}, nil
 	}
 }
 
@@ -296,7 +403,7 @@ func (c *Client) LoginWithQR(ctx context.Context, hooks LoginHooks) (AccountInfo
 				return AccountInfo{}, errors.New("login canceled on phone")
 			default:
 				emitStatus(QRFailed, "登录服务返回错误: "+poll.Message)
-				return AccountInfo{}, fmt.Errorf("QR login failed: %s", poll.Message)
+				return AccountInfo{}, &LoginError{Stage: LoginStageStatus, Status: poll.statusCode, Message: poll.Message}
 			}
 		}
 	}
@@ -337,17 +444,32 @@ func (c *Client) followLoginGET(ctx context.Context, startURL string) ([]byte, e
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("User-Agent", c.opts.UserAgent)
-		req.Header.Set("Referer", "https://pan.quark.cn/")
-		req.Header.Set("Accept", "application/json, text/plain, */*")
+		if c.profile.rendererHeaders {
+			// AccountInfo on a native macOS session is a first-party XHR just
+			// like Drive listing: same Chromium envelope, no Origin/Referer,
+			// and the same account-bound WSG headers.
+			c.setAPIHeaders(req, false)
+		} else {
+			req.Header.Set("User-Agent", c.opts.UserAgent)
+			req.Header.Set("Referer", "https://pan.quark.cn/")
+			req.Header.Set("Accept", "application/json, text/plain, */*")
+			c.setNativeAuthHeaders(req)
+		}
 		resp, err := c.loginClient.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, stripURLFromTransportError(err)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxLoginBody))
+		contentEncoding := resp.Header.Get("Content-Encoding")
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return nil, readErr
+		}
+		if len(body) > 0 && contentEncoding != "" {
+			body, err = decodeContentEncoding(body, contentEncoding, maxLoginBody)
+			if err != nil {
+				return nil, fmt.Errorf("decode account response: %w", err)
+			}
 		}
 		switch resp.StatusCode {
 		case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
@@ -448,58 +570,84 @@ func rawJSONScalar(raw json.RawMessage) (string, bool) {
 // session with a minimal drive listing request.
 func (c *Client) ExchangeTicket(ctx context.Context, ticket string) (AccountInfo, error) {
 	if strings.TrimSpace(ticket) == "" {
-		return AccountInfo{}, errors.New("empty service ticket")
+		return AccountInfo{}, &LoginError{Stage: LoginStageExchange, Err: errors.New("empty service ticket")}
 	}
 	u := c.opts.PanBaseURL + "/account/info?" + url.Values{"st": {ticket}, "lw": {"scan"}}.Encode()
 	body, err := c.followLoginGET(ctx, u)
 	if err != nil {
-		return AccountInfo{}, fmt.Errorf("exchange login ticket: %w", err)
+		return AccountInfo{}, &LoginError{Stage: LoginStageExchange, Err: fmt.Errorf("exchange login ticket: %w", err)}
 	}
-	account, err := parseAccountInfo(body)
-	if err != nil {
-		return AccountInfo{}, err
-	}
+	account, accountErr := parseAccountInfo(body)
 
 	// These calls gather cookies that are issued on different hosts. They are
 	// best-effort; the drive listing below is the authoritative validation.
+	accountQuery := url.Values{
+		"fr":       {c.profile.accountFR},
+		"platform": {c.profile.accountPlatform},
+	}
+	flushQuery := url.Values{}
+	c.profile.applyDriveDefaults(flushQuery)
 	bestEffort := []string{
 		c.opts.AuthBaseURL + "/",
 		c.opts.PanBaseURL + "/",
-		c.opts.PanBaseURL + "/account/user_login_method_info?fr=pc&platform=pc",
-		c.opts.DriveBaseURL + "/1/clouddrive/auth/pc/flush?pr=ucpro&fr=pc&uc_param_str=",
+		c.opts.PanBaseURL + "/account/user_login_method_info?" + accountQuery.Encode(),
+		c.opts.DriveBaseURL + "/1/clouddrive/auth/pc/flush?" + flushQuery.Encode(),
 	}
 	for _, raw := range bestEffort {
 		_, _ = c.followLoginGET(ctx, raw)
 	}
 	if err := c.ValidateSession(ctx); err != nil {
-		return AccountInfo{}, fmt.Errorf("login validation failed: %w", err)
+		return AccountInfo{}, &LoginError{Stage: LoginStageValidation, Err: fmt.Errorf("login validation failed: %w", err)}
 	}
 	if !c.store.HasAuthCookie() {
-		return AccountInfo{}, errors.New("login succeeded but no Quark session cookie was issued")
+		return AccountInfo{}, &LoginError{Stage: LoginStageCookie, Err: errors.New("login succeeded but no Quark session cookie was issued")}
+	}
+	if accountErr != nil {
+		// The profile endpoint has returned {"success":true,"data":null} for
+		// modern scan tickets even when cookies were issued. A validated Drive
+		// session is authoritative: do not discard a usable login solely
+		// because the optional nickname payload was absent.
+		return AccountInfo{}, nil
 	}
 	return account, nil
 }
 
 // ValidateSession performs a minimal drive request to verify the saved cookies.
 func (c *Client) ValidateSession(ctx context.Context) error {
-	q := url.Values{}
-	q.Set("pdir_fid", rootFID)
-	q.Set("_page", "1")
-	q.Set("_size", "1")
-	q.Set("_fetch_total", "1")
+	q := driveSortQuery(rootFID, 1, listPageSize, 1, "file_type:asc,updated_at:desc")
 	env, err := c.doJSON(ctx, http.MethodGet, "/1/clouddrive/file/sort", q, nil)
 	if err != nil {
 		return err
 	}
-	if len(env.Data) == 0 {
-		return errors.New("drive validation returned no data")
+	shape := validationDataShape(env.Data)
+	if shape == "absent" || shape == "null" {
+		return newSessionValidationError(env, shape)
+	}
+	var data map[string]json.RawMessage
+	if json.Unmarshal(env.Data, &data) != nil {
+		return newSessionValidationError(env, shape)
+	}
+	list, exists := data["list"]
+	if !exists {
+		return newSessionValidationError(env, shape+" without list")
+	}
+	if strings.TrimSpace(string(list)) == "null" {
+		return newSessionValidationError(env, shape+" with null list")
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(list, &items) != nil {
+		return newSessionValidationError(env, shape+" with non-array list")
 	}
 	return nil
 }
 
 // AccountInfo fetches the public profile using the current cookies.
 func (c *Client) AccountInfo(ctx context.Context) (AccountInfo, error) {
-	u := c.opts.PanBaseURL + "/account/info?fr=pc&platform=pc"
+	accountQuery := url.Values{
+		"fr":       {c.profile.accountFR},
+		"platform": {c.profile.accountPlatform},
+	}
+	u := c.opts.PanBaseURL + "/account/info?" + accountQuery.Encode()
 	body, err := c.followLoginGET(ctx, u)
 	if err != nil {
 		return AccountInfo{}, err

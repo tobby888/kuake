@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -15,6 +16,33 @@ type Session struct {
 	Cookie   string    `json:"cookie"`
 	Nickname string    `json:"nickname,omitempty"`
 	SavedAt  time.Time `json:"saved_at"`
+	// NativeAuth is issued by the official macOS client alongside its
+	// __kuus/__uus cookies. It is secret session material just like Cookie.
+	NativeAuth *NativeAuth `json:"native_auth,omitempty"`
+}
+
+// NativeAuth is the per-account material the official macOS renderer reads
+// from chrome.account.getUserInfo() and attaches to first-party requests.
+// It is only persisted for sessions established by the isolated official
+// client; legacy web/CAS sessions leave it nil.
+type NativeAuth struct {
+	KPS   string `json:"kps_wg"`
+	Sign  string `json:"sign_wg"`
+	VCode string `json:"vcode"`
+}
+
+// Complete reports whether all three renderer-injection headers are available
+// and safe to put into an HTTP header.
+func (a *NativeAuth) Complete() bool {
+	if a == nil {
+		return false
+	}
+	for _, value := range []string{a.KPS, a.Sign, a.VCode} {
+		if value == "" || strings.ContainsAny(value, "\r\n\x00") {
+			return false
+		}
+	}
+	return true
 }
 
 // DefaultSessionPath returns the per-user session location:
@@ -29,16 +57,28 @@ func DefaultSessionPath() (string, error) {
 
 // SaveSession writes the current cookie store atomically with 0600 permissions.
 func SaveSession(path string, store *CookieStore, nickname string) error {
+	return SaveSessionWithNativeAuth(path, store, nickname, nil)
+}
+
+// SaveSessionWithNativeAuth writes a native-client session atomically with
+// 0600 permissions. Legacy callers can keep using SaveSession.
+func SaveSessionWithNativeAuth(path string, store *CookieStore, nickname string, native *NativeAuth) error {
 	if path == "" {
 		return errors.New("empty session path")
 	}
 	if store == nil || store.Header() == "" {
 		return errors.New("refusing to save an empty session")
 	}
+	var savedNative *NativeAuth
+	if native.Complete() {
+		copy := *native
+		savedNative = &copy
+	}
 	payload, err := json.MarshalIndent(Session{
-		Cookie:   store.Header(),
-		Nickname: nickname,
-		SavedAt:  time.Now().UTC(),
+		Cookie:     store.Header(),
+		Nickname:   nickname,
+		SavedAt:    time.Now().UTC(),
+		NativeAuth: savedNative,
 	}, "", "  ")
 	if err != nil {
 		return err

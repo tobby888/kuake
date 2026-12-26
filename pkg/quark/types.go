@@ -15,6 +15,8 @@ type envelope struct {
 	Msg      string          `json:"msg"`
 	Data     json.RawMessage `json:"data"`
 	Metadata json.RawMessage `json:"metadata"`
+	// HTTPStatus is response metadata for diagnostics, never decoded from JSON.
+	HTTPStatus int `json:"-"`
 }
 
 // FileItem is the subset of a Quark drive entry used by a WebDAV mount.

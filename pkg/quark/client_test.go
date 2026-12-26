@@ -29,7 +29,7 @@ func TestDriveRetriesOnceWithRotatedCookie(t *testing.T) {
 			if cookie.Value != "new" {
 				t.Error("expected fresh cookie")
 			}
-			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"list":[]}}`)
 		default:
 			t.Error("unexpected extra request")
 		}

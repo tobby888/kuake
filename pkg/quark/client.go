@@ -20,11 +20,14 @@ const (
 	DefaultAuthBase  = "https://uop.quark.cn"
 	DefaultPanBase   = "https://pan.quark.cn"
 	// DefaultUserAgent reproduces the User-Agent of the Cloud Drive renderer
-	// window in the official desktop client 7.7.5.1119. The native Electron UA
+	// window in the historical Windows desktop client 7.7.5.1119. The native Electron UA
 	// is followed by the suffix appended by
 	// generateUserAgentForFusionQuantumWindow() in main.js:
 	//
 	//	quark-cloud-drive/2.5.40 Channel/pckk_other_ch
+	//
+	// On macOS NewClient selects DefaultMacUserAgent and the matching darwin
+	// protocol profile instead; see platform.go.
 	//
 	// The /1/clouddrive/file/download endpoint only admits multi-GiB files for
 	// requests carrying that desktop marker. A plain browser UA receives HTTP
@@ -42,10 +45,24 @@ type Options struct {
 	AuthBaseURL  string
 	PanBaseURL   string
 	// UserAgent overrides the desktop User-Agent for Drive API and CDN
-	// requests. Leave empty for DefaultUserAgent; a plain browser UA makes
+	// requests. Leave empty for the platform default (DefaultMacUserAgent on
+	// macOS, DefaultUserAgent otherwise); a plain browser UA makes
 	// /1/clouddrive/file/download reject large files with code 23018.
 	UserAgent string
-	CacheTTL  time.Duration
+	// Platform selects the desktop request profile. The zero value follows
+	// runtime.GOOS: macOS uses the darwin native-client profile and other
+	// systems keep the original Windows/web profile. Set PlatformDarwin to
+	// exercise the macOS protocol explicitly, or PlatformWindows to pin the
+	// legacy behavior on a Mac.
+	Platform PlatformProfile
+	// DeviceModel overrides the device_model request parameter on macOS. Leave
+	// empty to use the Mac's detected marketing model, falling back to "Mac".
+	DeviceModel string
+	// NativeAuth carries the account-bound WSG headers issued by the official
+	// macOS client. It is normally filled from Session.NativeAuth, never from
+	// an untrusted QR or server response alone.
+	NativeAuth *NativeAuth
+	CacheTTL   time.Duration
 	// AllowInsecure permits http:// download and upload URLs. It is intended for
 	// httptest servers only; production Quark URLs are HTTPS.
 	AllowInsecure bool
@@ -62,10 +79,12 @@ type Options struct {
 // use; writes are serialized by the WebDAV layer, not by this type.
 type Client struct {
 	opts        Options
+	profile     desktopProfile
 	store       *CookieStore
 	apiClient   *http.Client
 	loginClient *http.Client
 	dataClient  *http.Client
+	nativeAuth  NativeAuth
 
 	cacheMu  sync.RWMutex
 	dirCache map[string]dirCacheEntry
@@ -75,6 +94,9 @@ type Client struct {
 	dlPending map[string]*downloadFlight
 
 	downloadSegmentSize int64
+	// retryDelay is an internal test seam for idempotent GET transport
+	// failures. Nil uses the production exponential backoff.
+	retryDelay func(attempt int) time.Duration
 }
 
 type dirCacheEntry struct {
@@ -96,8 +118,12 @@ func NewClient(store *CookieStore, opts Options) *Client {
 	if opts.PanBaseURL == "" {
 		opts.PanBaseURL = DefaultPanBase
 	}
+	profile := newDesktopProfile(opts.Platform)
+	if model := strings.TrimSpace(opts.DeviceModel); model != "" {
+		profile.deviceName = model
+	}
 	if opts.UserAgent == "" {
-		opts.UserAgent = DefaultUserAgent
+		opts.UserAgent = profile.userAgent
 	}
 	if opts.CacheTTL == 0 {
 		opts.CacheTTL = defaultCacheTTL
@@ -126,17 +152,42 @@ func NewClient(store *CookieStore, opts Options) *Client {
 	}
 	c := &Client{
 		opts:                opts,
+		profile:             profile,
 		store:               store,
 		dirCache:            make(map[string]dirCacheEntry),
 		dlCache:             make(map[string]downloadLink),
 		dlPending:           make(map[string]*downloadFlight),
 		downloadSegmentSize: opts.DownloadSegmentSize,
 	}
-	cookieRT := &cookieTransport{base: base, store: store}
+	if opts.NativeAuth.Complete() {
+		c.nativeAuth = *opts.NativeAuth
+	}
+	// Production macOS first-party JSON requests go through Chromium's
+	// TLS/HTTP2 fingerprint, matching the official renderer that returns
+	// code 0 for the same URL and headers. Custom transports (tests and
+	// explicit proxies) keep full control, and CDN/OSS keep the Go base.
+	apiBase := base
+	loginBase := base
+	var chromeRT *firstPartyChromeTransport
+	if profile.rendererHeaders && opts.Transport == nil {
+		chromeRT = newFirstPartyChromeTransport(base)
+		chromeRT.store = store
+		chromeRT.authFn = func() NativeAuth { return c.nativeAuth }
+		if opts.NativeAuth != nil && opts.NativeAuth.Complete() {
+			// A saved native macOS session gets a fresh isolated official
+			// renderer on first use, with cookies and WSG headers injected.
+			// Fresh QR clients attach their authenticated login bridge instead;
+			// legacy/public sessions keep the TLS-impersonation fallback.
+			chromeRT.factory = newOfficialBrowserBridge
+		}
+		apiBase = chromeRT
+		loginBase = chromeRT
+	}
+	cookieRT := &cookieTransport{base: loginBase, store: store}
 	// doJSON tracks whether a 401 response rotated the cookie. Merging it
 	// in cookieTransport as well would lose that signal and could reapply a
 	// stale cookie when several upload workers receive replies together.
-	c.apiClient = &http.Client{Transport: base, Timeout: 60 * time.Second, CheckRedirect: noRedirect}
+	c.apiClient = &http.Client{Transport: apiBase, Timeout: 60 * time.Second, CheckRedirect: noRedirect}
 	c.loginClient = &http.Client{Transport: cookieRT, Timeout: 30 * time.Second, CheckRedirect: noRedirect}
 	// The data client deliberately has no cookie jar or automatic cookie
 	// injection: it talks to OSS and CDNs, which are not first-party hosts.
@@ -146,6 +197,61 @@ func NewClient(store *CookieStore, opts Options) *Client {
 
 // Store returns the cookie store used by the client.
 func (c *Client) Store() *CookieStore { return c.store }
+
+// NativeAuth returns a copy of the official-client account headers currently
+// attached to this client, or nil for a legacy web/CAS session.
+func (c *Client) NativeAuth() *NativeAuth {
+	if !c.nativeAuth.Complete() {
+		return nil
+	}
+	copy := c.nativeAuth
+	return &copy
+}
+
+// attachOfficialBridge gives this client's macOS first-party transport an
+// already authenticated official renderer, transferring ownership so the
+// rendered login session can serve subsequent Drive API calls.
+func (c *Client) attachOfficialBridge(b browserBridge) bool {
+	if c == nil || c.apiClient == nil {
+		return false
+	}
+	if t, ok := c.apiClient.Transport.(*firstPartyChromeTransport); ok {
+		t.attachBridge(b)
+		return true
+	}
+	return false
+}
+
+// detachOfficialBridge detaches the bridge without closing it (used when
+// validation fails and the login caller still owns cleanup).
+func (c *Client) detachOfficialBridge() {
+	if c == nil || c.apiClient == nil {
+		return
+	}
+	if t, ok := c.apiClient.Transport.(*firstPartyChromeTransport); ok {
+		t.detachBridge()
+	}
+}
+
+// Close terminates any official-renderer child process owned by this client
+// and removes its temporary profile. It is safe to call multiple times.
+func (c *Client) Close() {
+	if c == nil || c.apiClient == nil {
+		return
+	}
+	if t, ok := c.apiClient.Transport.(*firstPartyChromeTransport); ok {
+		t.closeBridge()
+	}
+}
+
+// UsesDefaultEndpoints reports whether this client talks to the production
+// Quark hosts. The macOS official-client login bridge is only used for those
+// hosts; custom gateways and httptest fixtures keep the public CAS flow.
+func (c *Client) UsesDefaultEndpoints() bool {
+	return c.opts.DriveBaseURL == DefaultDriveBase &&
+		c.opts.AuthBaseURL == DefaultAuthBase &&
+		c.opts.PanBaseURL == DefaultPanBase
+}
 
 type cookieTransport struct {
 	base  http.RoundTripper
@@ -179,14 +285,67 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+const (
+	maxAPIAttempts          = 3
+	maxAPITransportAttempts = 14
+)
+
+// networkRetryDelay keeps the first retries responsive, then waits two
+// seconds between attempts. Fourteen GET attempts cover about 22 seconds,
+// enough for short route changes or exhausted macOS ephemeral-port pools to
+// recover without masking a persistent failure forever.
+func (c *Client) networkRetryDelay(attempt int) time.Duration {
+	if c.retryDelay != nil {
+		return c.retryDelay(attempt)
+	}
+	delay := 300 * time.Millisecond
+	for i := 0; i < attempt && delay < 2*time.Second; i++ {
+		delay *= 2
+	}
+	if delay > 2*time.Second {
+		delay = 2 * time.Second
+	}
+	return delay
+}
+
 func (c *Client) setAPIHeaders(req *http.Request, hasBody bool) {
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Origin", "https://pan.quark.cn")
-	req.Header.Set("Referer", "https://pan.quark.cn/")
+	if c.profile.rendererHeaders {
+		// Values captured from the official macOS renderer's XHR final
+		// headers (CDP requestWillBeSentExtraInfo): Chromium client hints,
+		// Fetch Metadata, Accept-Language, and NO Origin/Referer. The old Go
+		// Origin/Referer and Channel-suffixed UA do not belong to this
+		// renderer request and trigger 14007 "[parms forbid]".
+		req.Header.Set("Accept-Language", macAcceptLanguage)
+		req.Header.Set("Sec-CH-UA", macSecCHUA)
+		req.Header.Set("Sec-CH-UA-Mobile", macSecCHUAMobile)
+		req.Header.Set("Sec-CH-UA-Platform", macSecCHUAPlatform)
+		req.Header.Set("Sec-Fetch-Site", macSecFetchSite)
+		req.Header.Set("Sec-Fetch-Mode", macSecFetchMode)
+		req.Header.Set("Sec-Fetch-Dest", macSecFetchDest)
+		// The explicit browser value prevents Go's transport from
+		// substituting "gzip" and signals that doJSON must decode any
+		// Content-Encoding itself.
+		req.Header.Set("Accept-Encoding", macAcceptEncoding)
+		req.Header.Set("Priority", macPriority)
+	} else {
+		req.Header.Set("Origin", "https://pan.quark.cn")
+		req.Header.Set("Referer", "https://pan.quark.cn/")
+	}
 	req.Header.Set("User-Agent", c.opts.UserAgent)
 	if hasBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	c.setNativeAuthHeaders(req)
+}
+
+func (c *Client) setNativeAuthHeaders(req *http.Request) {
+	if !c.nativeAuth.Complete() {
+		return
+	}
+	req.Header.Set("X-U-KPS-WG", c.nativeAuth.KPS)
+	req.Header.Set("X-U-SIGN-WG", c.nativeAuth.Sign)
+	req.Header.Set("X-U-VCODE", c.nativeAuth.VCode)
 }
 
 func parseRetryAfter(value string, now time.Time) time.Duration {
@@ -222,24 +381,20 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 	for k, vals := range query {
 		q[k] = append([]string(nil), vals...)
 	}
-	if !q.Has("pr") {
-		q.Set("pr", "ucpro")
-	}
-	if !q.Has("fr") {
-		q.Set("fr", "pc")
-	}
-	if !q.Has("uc_param_str") {
-		q.Set("uc_param_str", "")
-	}
+	c.profile.applyDriveDefaults(q)
 	fullURL := c.opts.DriveBaseURL + endpoint
-	if encoded := q.Encode(); encoded != "" {
+	encoded := q.Encode()
+	if c.profile.axiosEncoding {
+		encoded = encodeQueryAxios(q)
+	}
+	if encoded != "" {
 		fullURL += "?" + encoded
 	}
 
-	const maxAttempts = 3
 	authRetried := false
 	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	transportAttempt := 0
+	for attempt := 0; attempt < maxAPIAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -261,17 +416,43 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if method == http.MethodGet && attempt < maxAttempts-1 {
-				lastErr = err
-				if err := sleepWithContext(ctx, time.Duration(attempt+1)*300*time.Millisecond); err != nil {
-					return nil, err
+			if method == http.MethodGet {
+				retryLimit := maxAPIAttempts
+				if isRetryableTransportError(err) {
+					retryLimit = maxAPITransportAttempts
 				}
-				continue
+				for transportAttempt < retryLimit-1 {
+					lastErr = err
+					delay := c.networkRetryDelay(transportAttempt)
+					transportAttempt++
+					if err := sleepWithContext(ctx, delay); err != nil {
+						return nil, err
+					}
+					resp, err = c.apiClient.Do(req)
+					if err == nil {
+						break
+					}
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					// A retryable failure may be followed by a persistent
+					// one (for example a certificate error). Do not spend
+					// the long transient budget on that second class.
+					if !isRetryableTransportError(err) && transportAttempt >= maxAPIAttempts-1 {
+						break
+					}
+				}
 			}
-			return nil, fmt.Errorf("quark %s %s: %w", method, endpoint, err)
+			if err != nil {
+				return nil, fmt.Errorf("quark %s %s: %w", method, endpoint, err)
+			}
 		}
 		changed := c.store.UpdateFromResponse(resp)
+		if resp.Header.Get("X-Quarkdav-Bridge-Cookie-Changed") == "1" {
+			changed = true
+		}
 		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponse+1))
+		contentEncoding := resp.Header.Get("Content-Encoding")
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return nil, fmt.Errorf("read %s response: %w", endpoint, readErr)
@@ -279,9 +460,15 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 		if len(respBytes) > maxAPIResponse {
 			return nil, fmt.Errorf("quark %s response exceeds %d bytes", endpoint, maxAPIResponse)
 		}
+		if len(respBytes) > 0 && contentEncoding != "" {
+			respBytes, err = decodeContentEncoding(respBytes, contentEncoding, maxAPIResponse)
+			if err != nil {
+				return nil, fmt.Errorf("decode %s response: %w", endpoint, err)
+			}
+		}
 
 		if resp.StatusCode == http.StatusUnauthorized {
-			if !authRetried && changed && attempt+1 < maxAttempts {
+			if !authRetried && changed && attempt+1 < maxAPIAttempts {
 				authRetried = true
 				continue
 			}
@@ -292,7 +479,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 			if delay == 0 {
 				delay = time.Duration(attempt+1) * 500 * time.Millisecond
 			}
-			if attempt < maxAttempts-1 && delay <= 30*time.Second {
+			if attempt < maxAPIAttempts-1 && delay <= 30*time.Second {
 				if err := sleepWithContext(ctx, delay); err != nil {
 					return nil, err
 				}
@@ -300,9 +487,9 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 			}
 			return nil, &APIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "too many requests", Endpoint: endpoint}
 		}
-		if resp.StatusCode >= 500 && method == http.MethodGet && attempt < maxAttempts-1 {
+		if resp.StatusCode >= 500 && method == http.MethodGet && attempt < maxAPIAttempts-1 {
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			if err := sleepWithContext(ctx, time.Duration(attempt+1)*300*time.Millisecond); err != nil {
+			if err := sleepWithContext(ctx, c.networkRetryDelay(attempt)); err != nil {
 				return nil, err
 			}
 			continue
@@ -328,6 +515,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, apiError(endpoint, resp.StatusCode, env)
 		}
+		env.HTTPStatus = resp.StatusCode
 		return &env, nil
 	}
 	return nil, fmt.Errorf("quark %s %s failed after retries: %w", method, endpoint, lastErr)

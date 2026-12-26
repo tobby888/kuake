@@ -58,7 +58,11 @@ func patternData(n int) []byte {
 
 func TestLoginWithQRRedirectCookiesAndSession(t *testing.T) {
 	s := testquark.New(t)
-	client, store := newMockClient(t, s, time.Minute, nil)
+	// Keep this test as the regression guard for the original Windows/web
+	// profile even when the suite runs on macOS.
+	client, store := newMockClient(t, s, time.Minute, func(o *quark.Options) {
+		o.Platform = quark.PlatformWindows
+	})
 	var statuses []quark.QRStatus
 	qrCalls := 0
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

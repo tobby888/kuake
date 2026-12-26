@@ -87,6 +87,9 @@ func Run(session string, opts quark.Options) error {
 		if m.job != nil {
 			<-m.job.done
 		}
+		if m.client != nil {
+			m.client.Close()
+		}
 	}()
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
@@ -124,6 +127,15 @@ func clean(s string) string {
 	}, s)
 }
 
+func trimNotice(s string, max int) string {
+	s = strings.Join(strings.Fields(clean(s)), " ")
+	runes := []rune(s)
+	if len(runes) > max {
+		return string(runes[:max]) + "…"
+	}
+	return s
+}
+
 // Keep upstream text, signed URLs and credentials out of the terminal.
 func reason(err error) string {
 	switch {
@@ -133,6 +145,55 @@ func reason(err error) string {
 		return "操作已取消"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "等待超时，请重试"
+	}
+	var login *quark.LoginError
+	if errors.As(err, &login) {
+		switch login.Stage {
+		case quark.LoginStageToken:
+			return "获取登录二维码失败（取码接口异常）"
+		case quark.LoginStagePoll:
+			return "查询扫码状态失败，请检查网络后重试"
+		case quark.LoginStageStatus:
+			if login.Status != 0 {
+				return fmt.Sprintf("扫码确认未被登录服务接受（状态 %d）", login.Status)
+			}
+			return "扫码确认未被登录服务接受"
+		case quark.LoginStageExchange:
+			return "手机已确认，但换取登录凭据时网络请求失败"
+		case quark.LoginStageAccount:
+			return "手机已确认，但换票接口未返回账号资料"
+		case quark.LoginStageValidation:
+			var api *quark.APIError
+			if errors.As(login.Err, &api) {
+				return fmt.Sprintf("手机已确认，但新会话被网盘拒绝 (HTTP %d / %d)", api.HTTPStatus, api.Code)
+			}
+			return "手机已确认，但新会话未通过网盘校验"
+		case quark.LoginStageNativeValidation:
+			var api *quark.APIError
+			if errors.As(login.Err, &api) {
+				if login.Message != "" {
+					return fmt.Sprintf("官方客户端已确认并下发 Cookie，但后续网盘请求仍被拒绝 (HTTP %d / %d；%s)", api.HTTPStatus, api.Code, trimNotice(login.Message, 160))
+				}
+				return fmt.Sprintf("官方客户端已确认并下发 Cookie，但后续网盘请求仍被拒绝 (HTTP %d / %d)", api.HTTPStatus, api.Code)
+			}
+			if login.Err != nil {
+				msg := trimNotice(login.Err.Error(), 220)
+				if login.Message != "" {
+					msg += "；" + trimNotice(login.Message, 160)
+				}
+				return "官方客户端已确认并下发 Cookie，但后续网盘会话校验仍失败（" + msg + "）"
+			}
+			return "官方客户端已确认并下发 Cookie，但后续网盘会话校验仍失败"
+		case quark.LoginStageCookie:
+			if login.Message != "" {
+				return "手机已确认，但服务没有下发登录 Cookie（" + login.Message + "）"
+			}
+			return "手机已确认，但服务没有下发登录 Cookie"
+		case quark.LoginStageOfficialBridge:
+			return "官方客户端登录桥不可用或启动失败"
+		}
+	}
+	switch {
 	case errors.Is(err, quark.ErrAuthExpired):
 		return "会话已失效，请按 1 重新登录"
 	case errors.Is(err, quark.ErrRateLimited):

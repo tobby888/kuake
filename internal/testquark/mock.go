@@ -52,6 +52,16 @@ type node struct {
 	seq int
 }
 
+// ReceivedRequest is a copy of the method, path, query and User-Agent seen by
+// the mock. Tests use it to assert the platform protocol without reaching into
+// the HTTP client's private state.
+type ReceivedRequest struct {
+	Method    string
+	Path      string
+	Query     url.Values
+	UserAgent string
+}
+
 // Server is the mock HTTP server. Create it with New, use URL in quark.Options,
 // and set AllowInsecure because httptest uses http://127.0.0.1.
 type Server struct {
@@ -106,6 +116,7 @@ type Server struct {
 	cdnNoStoreSeen bool
 	authMetas      []string
 	lastCommitXML  string
+	requests       []ReceivedRequest
 }
 
 type mockTask struct {
@@ -429,6 +440,20 @@ func (s *Server) LastCommitXML() string {
 	defer s.mu.Unlock()
 	return s.lastCommitXML
 }
+
+// Requests returns a snapshot of all requests received so far, in order.
+func (s *Server) Requests() []ReceivedRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ReceivedRequest, len(s.requests))
+	for i, req := range s.requests {
+		out[i] = ReceivedRequest{
+			Method: req.Method, Path: req.Path, UserAgent: req.UserAgent,
+			Query: req.Query,
+		}
+	}
+	return out
+}
 func (s *Server) OSSCookieSeen() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -509,6 +534,11 @@ func (s *Server) driveAuthorized(w http.ResponseWriter, r *http.Request, allowMi
 // Router
 
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.requests = append(s.requests, ReceivedRequest{
+		Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), UserAgent: r.UserAgent(),
+	})
+	s.mu.Unlock()
 	p := r.URL.Path
 	switch {
 	case p == "/cas/ajax/getTokenForQrcodeLogin":

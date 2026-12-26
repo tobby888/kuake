@@ -6,6 +6,7 @@
 
 - **历史下载协议记录**来自官方桌面客户端 7.7.5.1119 的 `quark.dll` 与 `Resources/app.asar`。其中 `main.js` 的 `generateUserAgentForFusionQuantumWindow()` 给出 UA 后缀，渲染进程中的 `fileDownloadApi`、`getDownloadFileInfo`、`updateDownloadUrl`、`checkDownloadUrlExpired`、`downloadAtomicity` 与 `downloadPart` 描述取链、过期、CDN 请求和重试规则。
 - **历史登录和上传记录**来自官方桌面客户端 7.7.0.1113 与网页登录脚本，覆盖 CAS 扫码、换票、Cookie 轮换、预上传、秒传和 OSS 签名。
+- **macOS 原生桌面适配记录**来自本机 `/Applications/QuarkCloudDrive.app` 7.7.5.841（arm64）。用 REA 对 `quantum_app.asar` 与 `app.asar` 生成静态证据，再对解包的渲染器/主进程 JavaScript 和隔离启动后的官方客户端运行时做核对。证据编号、限制与修复说明见 [macOS 逆向与适配](macos-adaptation.md)。
 - **当前实现与验证范围**见 §5 至 §9。媒体类型、精确区间、提前请求下一段、短读恢复和上传并发均为网关自身的策略。测试使用 `internal/testquark`、`httptest` 和自定义 HTTP 传输层模拟上游行为。
 
 ## 2. 公共约定
@@ -18,13 +19,37 @@
 | CAS 登录 | `https://uop.quark.cn` |
 | Pan / 账号 | `https://pan.quark.cn` |
 
-Drive 请求最终拼成 `Base + /1/clouddrive/...`，默认自动补 query：
+`NewClient` 在 macOS（`runtime.GOOS == "darwin"`）选择 `macos-desktop` profile，其他系统保留原来的 `legacy-web` profile。`Options.Platform` 可显式设为 `darwin` 或 `windows`，`Options.UserAgent` / `Options.DeviceModel` 可覆盖平台默认值。**不要混用两套身份**：UA、公共 query 与登录二维码属于同一个客户端平台。
+
+Drive 请求最终拼成 `Base + /1/clouddrive/...`，默认自动补 query。
+
+### 2.1 两套桌面 profile
+
+| 项目 | Windows/Linux 及历史默认（`legacy-web`） | macOS（`macos-desktop`） |
+| --- | --- | --- |
+| 默认 User-Agent | 历史 Windows 客户端 7.7.5.1119，Chrome/144.0.7559.86 | 原生 macOS 7.7.5.841，Chromium 130.0.0.0，含 `QuarkPC` 与 `QuarkCloudDrivePC` |
+| `pr` | `ucpro` | `qk_clouddrive` |
+| `fr` | `pc` | `mac` |
+| `sys` | 不发送 | `darwin` |
+| `ve` | 不发送 | `7.7.5.841` |
+| `uc_param_str` | 空字符串 | `dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt` |
+| `device_model` | 不发送 | 本机营销型号，例如 `MacBook Air`；检测失败用官方渲染器的回退值 `Mac` |
+| 扫码 `client_id` | `532` | `640` |
+| 扫码落地页 | `https://su.quark.cn/4_eMHBJ` | `https://su.quark.cn/1_uNQL3` |
+
+`legacy-web` 的 Drive 默认 query 保持不变：
 
 ```text
 pr=ucpro&fr=pc&uc_param_str=
 ```
 
-请求头：
+`macos-desktop` 的默认 query 例如：
+
+```text
+device_model=MacBook+Air&fr=mac&pr=qk_clouddrive&sys=darwin&uc_param_str=dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt&ve=7.7.5.841
+```
+
+请求头（`legacy-web`）：
 
 ```text
 Accept: application/json, text/plain, */*
@@ -41,7 +66,15 @@ quark-cloud-drive/${isPackaged ? "2.5.40" : "1.0.0"} Channel/${"pckk@other_ch".r
 = quark-cloud-drive/2.5.40 Channel/pckk_other_ch
 ```
 
-项目历史对照表明，`/1/clouddrive/file/download` 曾按桌面 UA 后缀判断大文件请求。可用 `Options.UserAgent` 覆盖 UA。历史样本见 §5。
+macOS 默认 UA 为：
+
+```text
+Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 QuarkPC/7.7.5.841 QuarkCloudDrivePC/7.7.5.841 quark-cloud-drive/2.5.40
+```
+
+第十轮通过隔离官方 7.7.5.841 的 CDP `Network.requestWillBeSentExtraInfo` 捕获到主渲染器真实发往 `drive-pc.quark.cn` 的第一方 XHR：UA 止于 `quark-cloud-drive/2.5.40`，不带 `Channel/pckk_other_ch`；并携带 `sec-ch-ua: "Not?A_Brand";v="99", "Chromium";v="130"`、`sec-ch-ua-mobile: ?0`、`sec-ch-ua-platform: "macOS"`、`sec-fetch-site: same-site`、`sec-fetch-mode: cors`、`sec-fetch-dest: empty`、`accept-language: zh-CN,zh;q=0.9`。最终头没有 Origin/Referer，Cookie 只含域匹配的 `__kuus`、`__uus`（不发 `ctoken@pan.quark.cn` 或 `_UP_RI_@access-open.quark.cn`）。因此 Go 的 macOS `DefaultMacUserAgent` 使用该无后缀值；`generateUserAgentForFusionWindow()` 的 Channel 形态只保留在历史 Windows 默认 profile。Mac 查询串还按 axios 序列化保留 `:`/`,` 原字符。历史 Windows 下载样本的 Channel 后缀与实测说明仍见 §5。
+
+项目历史对照表明，`/1/clouddrive/file/download` 曾按桌面 UA 后缀判断大文件请求。可用 `Options.UserAgent` 覆盖 UA。历史 Windows 样本见 §5；macOS 默认 UA 未用真实账号做大文件下载复测，见 §9。
 
 业务响应通常为：
 
@@ -82,10 +115,47 @@ quark-cloud-drive/${isPackaged ? "2.5.40" : "1.0.0"} Channel/${"pckk@other_ch".r
 
 ## 3. 登录
 
-### 3.1 二维码 token
+### 3.0 macOS：隔离官方客户端的 native 登录桥
+
+真实手机复测证明公开 CAS 明文链在 Mac 上不能建立可用桌面会话：二维码可扫、手机可确认，但换票后用 Go 请求 Drive 列表得到 HTTP 401 / `code=31001`。因此 macOS 生产扫码默认改走 `Client.LoginWithOfficialQR`（仅 darwin 实现），旧公开流程只作为非 macOS、自定义网关、Windows profile 或显式 `--qr-mode=public` / `QUARKDAV_QR_MODE=public` 的回退。
+
+官方 macOS 7.7.5.841 的 native 登录路径由本机已安装的官方客户端在隔离 profile 中完成：
+
+1. 临时 `0700` `--user-data-dir`、临时工作目录和回环随机 CDP 端口启动 `/Applications/QuarkCloudDrive.app/Contents/MacOS/QuarkCloudDrive`；不读取用户日常 profile。
+2. 调用 `chrome.account.getTokenForQrcodeLogin()`，得到 `code=0` 的 `data.token` 与真实 `data.__trace_id__`，按官方渲染器模板生成二维码并回调界面。
+3. 每 2 秒调用高层 `chrome.account.login(chrome.account.AccountLoginType.LOGIN_TYPE_QRCODE,{token})`。官方 `ErrCode` 枚举写的是 `Success=20000`、`QRCodeNotConfirmed=55401`、`QRCodeExpired=55402`；运行时有效新 token 返回外层 `code=55401`（待确认），无效 token 返回 `code=55402`（过期/无效）。外层 `code=0`（或官方成功码）才视为确认；55402 重新取码，未知码如实报错，不把待确认当失败或把旧 CAS 的 `50004003` 套给 native。
+4. 确认后只从该临时 profile 经回环 CDP `Network.getAllCookies` 读回 `.quark.cn` 的第一方 Cookie，必须出现非空的 `__puus` 或 `__pus` 才导出；`ctoken` 访客值和 native-only `__kuus`/`__uus` 不足以构成会话，后者也不导入 Go。
+5. 合并导出的 Cookie 到 Go `CookieStore`，随后执行本项目的 `ValidateSession()` 真实 Drive 列表校验；成功才返回并保存。账号昵称仍为可选资料。
+6. 成功、失败、取消、超时统一关闭 WebSocket、终止临时官方进程组、清理临时 profile（含 Cookie）。错误用 `LoginError{official_bridge}` 等阶段表示，不包含 token、ticket 或 Cookie。
+
+CDP 只连接本机回环的临时官方实例，用于控制与 Cookie 读回。Go 不实现、不伪造 native `quantum.wsg.sign/encrypt/decrypt`；这一层由官方应用自己完成。非 darwin 构建的 `OfficialLoginAvailable()` 恒为 false，`LoginWithOfficialQR` 返回 `ErrOfficialLoginUnavailable`。真实账号确认后的 native 会话到纯 Go Drive 请求的衔接边界见 §9。
+
+### 3.1 公开 CAS 兼容流程（回退）
+
+公开回退按 §2 的 profile 发送**整套平台身份**。官方 macOS 7.7.5.841 的 JS 不再直接拼旧网页登录 URL：它调用 native `chrome.account.getTokenForQrcodeLogin`，拿到 `token` 与 `__trace_id__`，再拼当前桌面客户端的扫码 URL。下表是本项目公开 CAS 流程与官方 Mac 行为的对应关系：
+
+| 项目 | macOS profile | `legacy-web` |
+| --- | --- | --- |
+| 取 token / 轮询的公开 CAS query | `client_id=640&v=1.2&request_id=<uuid>&token=...` | 原样 `client_id=532&v=1.2&...` |
+| 二维码 URL 前缀 | `https://su.quark.cn/1_uNQL3` | `https://su.quark.cn/4_eMHBJ` |
+| 二维码 `platform` | `mac` | 不发送 |
+| 二维码 `tid` | 官方响应有 `__trace_id__` 时用其值；公开 CAS 不返回时用请求 UUID 派生的 16 位十六进制关联值 | 不发送 |
+| 二维码 `ssb` | 不发送 | `weblogin` |
+
+macOS 的 `uc_biz_str=S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0` 与桌面 `client_id=640`、`platform=mac` 一起生成。官方原生桥在取 token 时还有签名/加密层；Go 用公开 CAS 的明文 GET 换取同一类 token，并未复刻 native 的 WirelessSecurityGuard。验证边界见 §9。
+
+### 3.2 二维码 token
+
+`legacy-web`：
 
 ```http
 GET https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2&request_id=<uuid-v4>
+```
+
+`macos-desktop` 使用相同的公开端点和 `v=1.2`，但 `client_id=640`：
+
+```http
+GET https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=640&v=1.2&request_id=<uuid-v4>
 ```
 
 成功响应：
@@ -96,7 +166,7 @@ GET https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2&req
 
 必须合并响应上的 `Set-Cookie`（例如 `_UP_SESSION`），随后轮询会带上它。
 
-二维码内容：
+`legacy-web` 二维码内容：
 
 ```text
 https://su.quark.cn/4_eMHBJ?<url.Values.Encode()>
@@ -112,11 +182,21 @@ uc_param_str=
 uc_biz_str=S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0
 ```
 
-### 3.2 轮询
+`macos-desktop` 二维码内容（参数由 `url.Values.Encode()` 编码，值均为脱敏占位）：
+
+```text
+https://su.quark.cn/1_uNQL3?client_id=640&platform=mac&tid=<trace-or-local-16-hex>&token=<qr-token>&uc_biz_str=S%3Acustom%7COPT%3ASAREA%400%7COPT%3AIMMERSIVE%401%7COPT%3ABACK_BTN_STYLE%400&uc_param_str=
+```
+
+官方渲染器从 native 结果取得 `tid=<__trace_id__>`；Go 的公开 CAS JSON 只有 `status/message/data.members.token`，没有该字段，因此用同一个一次性 `request_id` 去掉连字符后的前 16 个十六进制字符填充，仅作为二维码关联值。若兼容响应提供 `data.__trace_id__` 或 `data.members.__trace_id__`，Go 优先使用响应值。不要把这个兼容层描述为 native 签名接口。
+
+### 3.3 轮询
 
 ```http
-GET https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken?client_id=532&v=1.2&request_id=<uuid>&token=<qr-token>
+GET https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken?client_id=<profile-id>&v=1.2&request_id=<uuid>&token=<qr-token>
 ```
+
+`profile-id` 在 macOS 为 640，在 `legacy-web` 为 532；取 token 与轮询必须使用同一个 id 和同一客户端的 CookieStore。
 
 每 2 秒一次；总超时由 CLI `--timeout` 控制（默认 5 分钟）。状态：
 
@@ -131,7 +211,7 @@ GET https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken?client_id=532&v=
 
 短暂的网络错误最多连续容忍 3 次；上下文取消/超时立即结束。CLI 只打印状态变化，不打印 token 或 ticket。
 
-### 3.3 票据换 Cookie
+### 3.4 票据换 Cookie
 
 ```http
 GET https://pan.quark.cn/account/info?st=<service_ticket>&lw=scan
@@ -155,15 +235,19 @@ GET https://pan.quark.cn/account/info?st=<service_ticket>&lw=scan
 - `GET https://drive-pc.quark.cn/1/clouddrive/auth/pc/flush?pr=ucpro&fr=pc&uc_param_str=`
 - `GET https://pan.quark.cn/` 与 `https://uop.quark.cn/`
 
+macOS profile 的 `user_login_method_info` 与账号资料 query 使用 `fr=mac&platform=mac`，flush 使用 §2.1 的完整 Drive 公共参数（路径仍为 `/1/clouddrive/auth/pc/flush`，其中 `pc` 是官方沿用的路径名，不代表平台为 Windows）。`AccountInfo()` 也使用当前 profile 的账号 query。换票入口仍是公开的 `/account/info?st=...&lw=scan`，这一点是兼容实现，不等同于 native 客户端内部换票。
+
+换票响应兼容两类契约：正常的 `data` 账号对象可取昵称/UID/头像；现代接口也可能返回 `{"success":true,"data":null,"code":"OK"}`。后者不直接丢弃会话，而是继续收集 Cookie、flush 和最小列表校验；只有校验成功且存在 `__puus`/`__pus`/`ctoken` 登录 Cookie 才返回成功，账号资料可为空。访客 `ctoken` 不能使 Drive 列表通过。登录失败以 `LoginError` 的 `qr_token` / `qr_poll` / `qr_status` / `ticket_exchange` / `account_profile` / `session_validation` / `session_cookie` / `official_bridge` / `native_session_validation` 阶段分类，底层 `APIError` 保留；错误文本不包含服务票据或二维码令牌。`native_session_validation` 只在官方桥已导出 `__puus`/`__pus` 后仍被纯 Go Drive 请求拒绝时出现。
+
 最后发起最小列表请求验证：
 
 ```http
-GET /1/clouddrive/file/sort?pdir_fid=0&_page=1&_size=1&_fetch_total=1&pr=ucpro&fr=pc&uc_param_str=
+GET /1/clouddrive/file/sort?pdir_fid=0&_page=1&_size=1&_fetch_total=1&<当前 profile 的 Drive 默认参数>
 ```
 
 即使前面没有拿到 `__puus`，该请求也可能在响应中下发它；`doJSON` 会合并 Set-Cookie。验证成功后要求 Cookie 存储中至少存在 `__puus`、`__pus`、`ctoken` 之一，否则报错。
 
-### 3.4 会话存储
+### 3.5 会话存储
 
 `Session` JSON：
 
@@ -175,7 +259,7 @@ GET /1/clouddrive/file/sort?pdir_fid=0&_page=1&_size=1&_fetch_total=1&pr=ucpro&f
 }
 ```
 
-- 默认路径：`os.UserConfigDir()/quarkdav/session.json`（Windows 通常在 `%AppData%\quarkdav\session.json`）。
+- 默认路径：`os.UserConfigDir()/quarkdav/session.json`（Windows 通常在 `%AppData%\quarkdav\session.json`；macOS 为 `~/Library/Application Support/quarkdav/session.json`）。
 - 写入：同目录临时文件、`0600`、`Sync`、重命名原子替换；Windows 重命名失败时移除旧文件后重试一次。
 - `serve` 启动校验成功后会把可能轮换的 Cookie 回写；运行中通过 `CookieStore.SetOnChange` 串行化回写。
 - `QUARK_COOKIE` 环境变量覆盖会话文件时不回写；`whoami` 从会话文件读取且账号接口返回昵称时会更新缓存昵称。
@@ -254,7 +338,7 @@ GET /1/clouddrive/task?task_id=<id>&retry_index=<0-based>
 
 ```http
 POST /1/clouddrive/file/download
-User-Agent: <§2 的官方桌面 UA，含 quark-cloud-drive/2.5.40 Channel/pckk_other_ch>
+User-Agent: <§2 的历史 Windows 官方桌面 UA，含 quark-cloud-drive/2.5.40 Channel/pckk_other_ch；macOS 默认以 §2 macOS 段捕获的无后缀 UA 为准>
 Content-Type: application/json
 
 {"fids":["<fid>"],"support_error_code":["41060"]}
@@ -581,6 +665,8 @@ POST /1/clouddrive/file/upload/finish
 
 **历史实机记录**包含对一个 6,025,958,076 字节 MP4 的取链和首尾 Range 检查，以及对一个 636,976 字节 MKV 的完整 GET。上述结果仅描述旧版本的观察。当前测试中的多 GiB 文件只按请求生成少量字节，无法据此推断真实网络吞吐量、账号限速或特定播放器的实机兼容性。
 
+**macOS 适配的实测边界**：本机 arm64 构建的 `quarkdav login` 对真实公开 CAS 完成过取 token 和未扫码轮询，随后按 `--timeout` 退出且未写会话；公开 CAS 在对照探测中对 532/640 都返回过 token，并用 640 轮询得到过等待状态。以 macOS 参数请求未携带凭证的 `/1/clouddrive/file/sort` 返回预期的 HTTP 401 / `code=31001 require login [guest]`。用户手动实测确认：旧 TUI 最初只显示默认“操作失败”；加入分阶段诊断后，真实手机确认的公开 CAS 换票得到 `手机已确认，但新会话被网盘拒绝 (HTTP 401 / 31001)`，因此旧公开链不能作为可用登录路径。第三轮改为隔离官方 native 桥；运行时探针已验证 native 取 token/trace、高层 QR 登录入口对有效 token 返回 55401 待确认、对无效 token 返回 55402、guest profile 无登录会话且退出清理无残留。第四轮真实确认让 native 入口离开待确认，但旧读取器只认 `__puus`/`__pus`。第五轮改为验收 native `getUserInfo` 的 `uId`/`uid_wsg`/`kps_wg`/`sign_wg`/`vcode` 与刷新后的 `__kuus`/`__uus`，用户真机进入 Go Drive 校验。第六轮误加主进程直连用的 `guid`，第八轮真机得到 `HTTP 403 / code=14007 [parms forbid]` 后逐字检查渲染器路径：`setInterceptBeforeSendRequestRule` 只注入三个 `X-U-*`，`sortableList()` 还要求完整列表查询参数。现已撤回 `guid` 并统一校验/列表参数。第九轮用户真机完成确认并下发 Cookie 后，诊断给出 `dial tcp 203.119.174.197:443: connect: can't assign requested address`：请求已用完整排序查询，失败发生在本地 TCP 连接阶段，没有 HTTP 响应，不能判作新的服务端业务拒绝。第九轮改为先停止并清理隔离官方实例，再对幂等 GET 的瞬时传输失败作约 22 秒有界退避，不重试应用业务码；修正后的真实账号读写仍待复测。不能把模拟登录、未扫码轮询、native 待确认或 CDP 重连测试当作最终登录成功。 第十一轮用户真机诊断给出 `rendererCompare[goenc=http200/codenone axraw=http200/codenone]`：官方渲染器 XHR 已回 HTTP 200，旧探针因未解密而 code=none；Go 仍 403/14007。再对照 CDP 最终请求头，Go 尚缺 `accept-encoding: gzip, deflate, br, zstd` 与 `priority: u=1, i`。Go 已补齐两值并实现 gzip/deflate/zstd 响应解码（Brotli 时 GET 有界回退），探针改为对 `X-U-Content-Encoding: wg` 调用官方 native 解密后只报告数值业务码、编码/类型类别与长度。 第十二轮真机探针在登录态返回 `http200/len=10502/enc=none/ct=json/ce=gzip/code=0`（两种查询编码均如此），而 Go 仍 403/14007，确认剩余差异是 Chromium 与 Go 的 TLS/HTTP2 传输指纹。默认 macOS 生产第一方 HTTPS 请求现使用 Chromium 指纹传输（tls-client Chrome_131 近似官方 Chrome 130、Chromium HTTP/2 设置与头顺序）；localhost、非 quark/uc 域名和自定义 Transport 仍走原 Go transport。gzip/br/zstd 解码、Cookie/X-U 头、重试与校验仍由 Go 负责；修正后真实账号仍待复测。 第十三轮进一步用回环 CONNECT 代理读取官方 Electron 的真实 ClientHello：扩展集合无 cert compression/ML-KEM、ALPN 为 http/1.1→h2、groups/key_share 仅 GREASE+X25519(+P256/P384)、含 ECH GREASE 与 ALPS 17513、每次随机扩展顺序；股票 Chrome_131 与此不同。已重建自定义 Electron Chrome130 profile，并让登录探针捕获成功 XHR 的真实 Cookie/X-U/UA 安全采用（诊断只输出匹配标签）。 第十四轮真机 compare[ck=match xu=diff ua=match] 后，继续用 --ignore-certificate-errors 的隔离官方 MITM 抓 HTTP/2 帧：SETTINGS 与 WINDOW_UPDATE 匹配，但 HEADERS priority 为 Exclusive=true/StreamDep=0/Weight=219，tls-client 默认 255；已显式设置 headerPriority 为 219，Chrome transport 禁 keepalive 使每个请求成为新连接首流，并在探针前清浏览器缓存。 第十五轮对官方 Electron 的 HTTP/2 HEADERS 做 HPACK 解码，发现 Chromium 头序非字母序：GET 为 sec-ch-ua-platform→user-agent→accept→sec-ch-ua→sec-ch-ua-mobile→x-u-*→sec-fetch-*→accept-encoding→accept-language→cookie→priority；POST 在其固定位置插入 content-length/content-type。Go 已按抓包重排；修正后的真实账号仍待复测。
+
 ## 10. 维护指引
 
 若夸克接口变更，优先排查：
@@ -592,3 +678,6 @@ POST /1/clouddrive/file/upload/finish
 5. WebDAV 状态码映射与 `x/net/webdav` 版本行为（特别是 `ServeContent` 先写头后吞读错误、`Handler` 对 `OpenFile` 错误写通用 404 文本的行为，必须由 §7.2 的延迟提交层覆盖）。
 
 本地回归使用 `go vet ./...` 和 `go test ./... -count=1`。支持竞态检测的环境可再运行 `go test -race ./... -count=1`。有已授权测试账号与播放器时，可额外检查目录扫描、HEAD、短区间、片尾定位、连续拖动和断开连接。记录文件大小、请求区间、响应码和耗时即可，避免记录账号凭据及签名链接。
+
+
+**第十七轮 macOS 登录架构更新**：真机证明官方 Chromium XHR 在 cache=none 下 code=0，而 Go 用捕获头与原始 native 头均 14007。生产 macOS 第一方 JSON API 现通过隔离官方 Electron 渲染器的 XHR 执行（二维码登录复用已登录 bridge；`serve/whoami` 复制保存会话时启动临时官方实例并 CDP 注入 Cookie/X-U），Go 仍负责查询构造、响应解析与列表校验，并在 TUI/CLI 退出时通过 Client.Close 清理子进程与临时 profile。

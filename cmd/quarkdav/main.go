@@ -119,19 +119,19 @@ func defaultSessionPath() string {
 	return p
 }
 
-func loadCookieStore(sessionPath string) (*quark.CookieStore, string, error) {
+func loadCookieStore(sessionPath string) (*quark.CookieStore, string, *quark.NativeAuth, error) {
 	if raw := strings.TrimSpace(os.Getenv("QUARK_COOKIE")); raw != "" {
 		store := quark.NewCookieStore(raw)
 		if store.Header() == "" {
-			return nil, "", errors.New("环境变量 QUARK_COOKIE 中没有可解析的 Cookie")
+			return nil, "", nil, errors.New("环境变量 QUARK_COOKIE 中没有可解析的 Cookie")
 		}
-		return store, "", nil
+		return store, "", nil, nil
 	}
 	sess, err := quark.LoadSession(sessionPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	return quark.NewCookieStore(sess.Cookie), sess.Nickname, nil
+	return quark.NewCookieStore(sess.Cookie), sess.Nickname, sess.NativeAuth, nil
 }
 
 func runLogin(args []string) error {
@@ -141,12 +141,20 @@ func runLogin(args []string) error {
 	cookie := fs.String("cookie", "", "直接导入浏览器 Cookie 请求头（也支持环境变量 QUARK_COOKIE）")
 	timeout := fs.Duration("timeout", 5*time.Minute, "等待扫码登录的最长时间")
 	qrOut := fs.String("qr-out", "", "二维码 PNG 保存路径（默认保存到会话目录下的 login-qr.png）")
+	defaultQRMode := strings.TrimSpace(os.Getenv("QUARKDAV_QR_MODE"))
+	if defaultQRMode == "" {
+		defaultQRMode = "auto"
+	}
+	qrMode := fs.String("qr-mode", defaultQRMode, "扫码登录实现：auto 优先官方客户端原生桥，public 强制公开 CAS")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "用法: quarkdav login [--session PATH] [--cookie RAW] [--timeout 5m] [--qr-out PATH]")
+		fmt.Fprintln(fs.Output(), "用法: quarkdav login [--session PATH] [--cookie RAW] [--timeout 5m] [--qr-out PATH] [--qr-mode auto|public]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *qrMode != "auto" && *qrMode != "public" {
+		return fmt.Errorf("不支持的 --qr-mode %q（可选 auto 或 public）", *qrMode)
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("login 不接受位置参数: %v", fs.Args())
@@ -167,6 +175,7 @@ func runLogin(args []string) error {
 			return errors.New("提供的 Cookie 为空或格式不正确")
 		}
 		client := quark.NewClient(store, quark.Options{})
+		defer client.Close()
 		if err := client.ValidateSession(ctx); err != nil {
 			return fmt.Errorf("Cookie 校验失败: %w", err)
 		}
@@ -184,6 +193,7 @@ func runLogin(args []string) error {
 
 	store := quark.NewCookieStore("")
 	client := quark.NewClient(store, quark.Options{})
+	defer client.Close()
 
 	qrPath := strings.TrimSpace(*qrOut)
 	if qrPath == "" {
@@ -218,7 +228,13 @@ func runLogin(args []string) error {
 			fmt.Println(message)
 		},
 	}
-	account, err := client.LoginWithQR(ctx, hooks)
+	var account quark.AccountInfo
+	var err error
+	if *qrMode != "public" && quark.OfficialLoginAvailable() && client.UsesDefaultEndpoints() {
+		account, err = client.LoginWithOfficialQR(ctx, hooks)
+	} else {
+		account, err = client.LoginWithQR(ctx, hooks)
+	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("等待扫码超时（%s），请重新运行 quarkdav login", *timeout)
@@ -228,7 +244,7 @@ func runLogin(args []string) error {
 		}
 		return err
 	}
-	if err := quark.SaveSession(*sessionPath, store, account.Nickname); err != nil {
+	if err := quark.SaveSessionWithNativeAuth(*sessionPath, store, account.Nickname, account.NativeAuth); err != nil {
 		return fmt.Errorf("保存登录会话失败: %w", err)
 	}
 	printLoginSuccess(account, *sessionPath)
@@ -288,12 +304,14 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	store, nickname, err := loadCookieStore(*sessionPath)
+	store, nickname, nativeAuth, err := loadCookieStore(*sessionPath)
 	if err != nil {
 		return err
 	}
 	fromEnv := strings.TrimSpace(os.Getenv("QUARK_COOKIE")) != ""
+	opts.NativeAuth = nativeAuth
 	client := quark.NewClient(store, opts)
+	defer client.Close()
 	checkCtx, checkCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	err = client.ValidateSession(checkCtx)
 	if err == nil && nickname == "" {
@@ -314,7 +332,7 @@ func runServe(args []string) error {
 	// before serving when the session came from the session file. A temporary
 	// QUARK_COOKIE environment override is never written to disk.
 	if !fromEnv {
-		if err := quark.SaveSession(*sessionPath, store, nickname); err != nil && logger != nil {
+		if err := quark.SaveSessionWithNativeAuth(*sessionPath, store, nickname, nativeAuth); err != nil && logger != nil {
 			logger.Printf("[auth] 保存校验后的会话失败: %v", err)
 		}
 	}
@@ -325,7 +343,7 @@ func runServe(args []string) error {
 		store.SetOnChange(func() {
 			saveMu.Lock()
 			defer saveMu.Unlock()
-			if err := quark.SaveSession(*sessionPath, store, nickname); err != nil && logger != nil {
+			if err := quark.SaveSessionWithNativeAuth(*sessionPath, store, nickname, nativeAuth); err != nil && logger != nil {
 				logger.Printf("[auth] 保存刷新后的会话失败: %v", err)
 			}
 		})
@@ -412,11 +430,12 @@ func runWhoAmI(args []string) error {
 	if fs.NArg() != 0 {
 		return fmt.Errorf("whoami 不接受位置参数: %v", fs.Args())
 	}
-	store, nickname, err := loadCookieStore(*sessionPath)
+	store, nickname, nativeAuth, err := loadCookieStore(*sessionPath)
 	if err != nil {
 		return err
 	}
-	client := quark.NewClient(store, quark.Options{})
+	client := quark.NewClient(store, quark.Options{NativeAuth: nativeAuth})
+	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	if err := client.ValidateSession(ctx); err != nil {
@@ -434,7 +453,7 @@ func runWhoAmI(args []string) error {
 	// Refresh the cached nickname when we loaded from a session file and the
 	// profile endpoint succeeded. QUARK_COOKIE imports are not written here.
 	if accErr == nil && account.Nickname != "" && strings.TrimSpace(os.Getenv("QUARK_COOKIE")) == "" {
-		if err := quark.SaveSession(*sessionPath, store, nickname); err != nil {
+		if err := quark.SaveSessionWithNativeAuth(*sessionPath, store, nickname, nativeAuth); err != nil {
 			fmt.Fprintf(os.Stderr, "警告: 更新会话文件失败: %v\n", err)
 		}
 	}

@@ -23,6 +23,27 @@ const (
 	taskMaxPolls  = 600 // five minutes for very large folder operations
 )
 
+// driveSortQuery mirrors the current official renderer's sortableList()
+// request. The modern Drive gateway validates these list-shape parameters:
+// older clients only sent pdir_fid/_page/_size/_fetch_total and the server
+// rejects that sparse request with 14007 "[parms forbid]". Keep validation and
+// actual directory listings on this single official-shaped query builder.
+func driveSortQuery(dirFID string, page, size, total int, sort string) url.Values {
+	q := url.Values{}
+	q.Set("pdir_fid", dirFID)
+	q.Set("_page", strconv.Itoa(page))
+	q.Set("_size", strconv.Itoa(size))
+	q.Set("_fetch_total", strconv.Itoa(total))
+	q.Set("_fetch_sub_dirs", "0")
+	q.Set("_sort", sort)
+	q.Set("cat", "")
+	q.Set("kkkk", "1")
+	q.Set("fetch_all_file", "1")
+	q.Set("fetch_risk_file_name", "1")
+	q.Set("last_view_file_size", "1")
+	return q
+}
+
 // ValidateName checks a name that will become a single remote path segment.
 func ValidateName(name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
@@ -77,13 +98,7 @@ func (c *Client) fetchDirPages(ctx context.Context, dirFID string) ([]FileItem, 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		q := url.Values{}
-		q.Set("pdir_fid", dirFID)
-		q.Set("_page", strconv.Itoa(page))
-		q.Set("_size", strconv.Itoa(listPageSize))
-		q.Set("_fetch_total", "1")
-		q.Set("_fetch_sub_dirs", "0")
-		q.Set("_sort", "file_type:asc,updated_at:desc")
+		q := driveSortQuery(dirFID, page, listPageSize, 1, "file_type:asc,updated_at:desc")
 		env, err := c.doJSON(ctx, http.MethodGet, "/1/clouddrive/file/sort", q, nil)
 		if err != nil {
 			return nil, fmt.Errorf("list folder %s page %d: %w", dirFID, page, err)
