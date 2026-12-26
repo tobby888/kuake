@@ -1,0 +1,14 @@
+# Local build output
+/dist/
+*.exe
+*.test
+*.out
+
+# Local research material (desktop bundle extracts, third-party references)
+/.research/
+
+# Credentials and login artifacts
+session.json
+*.session.json
+login-qr.png
+.env

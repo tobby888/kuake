@@ -1,0 +1,283 @@
+# quarkdav
+
+用 Go 编写的夸克网盘终端客户端和 WebDAV 网关。打开程序即可浏览网盘、上传、下载或新建目录。需要播放时，在本机启动只读 WebDAV，连接 PotPlayer、Infuse、VLC 或 mpv。原来的命令行挂载方式仍可使用。
+
+> 这是基于客户端与网页端实际请求还原出的**非官方**实现，与夸克官方无关。夸克没有公开承诺这些私有接口的稳定性；接口变更时可能需要更新本项目的协议层。登录 Cookie 等同于账号凭证，请只保存在本机可信环境。
+
+## 打开终端界面
+
+在 Windows 直接运行 [dist/quarkdav.exe](dist/quarkdav.exe)，也可在 PowerShell 执行 `.\dist\quarkdav.exe tui`。建议使用 Windows Terminal，至少 80 列、24 行。源码用户可以运行 `go run ./cmd/quarkdav tui`。
+
+| 页面 | 常用操作 |
+| --- | --- |
+| `1 账号` | 首次使用按 `Enter` 扫码，用夸克 App 确认。窗口较小时按 `o` 打开临时二维码图片。也可按 `c` 粘贴 Cookie。已有会话会自动校验，按 `s` 可重新扫码。 |
+| `2 文件` | `↑↓` 选中，`Enter` 进入目录，`←` 返回，`/` 筛选当前目录，`Esc` 清除筛选，`r` 刷新，`n` 新建目录。支持 Home、End 和翻页键。 |
+| `3 服务` | 默认仅本机。用 `t` 改端口，`h` 切换本机或具体局域网 IPv4，`u` 和 `p` 设置 WebDAV 用户名和密码。按 `Enter` 启动，`s` 停止。 |
+| `4 播放器` | 用 `← →` 选择本机播放器，`r` 重新检测，`e` 指定程序或安装目录，`c` 复制服务地址。服务运行时按 `Enter` 返回文件页。 |
+
+按数字键或 `Tab` 切换页面，`q` 退出。运行服务或传输文件时，按 `q` 后需再按 `y` 确认。按 `Ctrl+C` 直接退出。服务地址、WebDAV 密码和播放器设置仅在本次运行有效。
+
+### 上传和下载
+
+登录后即可传输文件，无须启动 WebDAV。
+
+- **下载** 选中文件后按 `d`，在本机目录选择器中用方向键导航，按空格保存到当前目录。下载先写入同目录临时文件，核对长度及网盘提供的 MD5 或 SHA1，再生成目标文件。
+- **上传** 打开目标网盘文件夹，按 `u` 选择本机文件，再按 `Enter` 确认上传。直接读取本机源文件，传输期间请勿修改。上传开始前会检查目标目录中的同名条目。
+- 在本机选择器中也可以按 `i`，粘贴完整文件或目录路径，方便跨盘选择。遇到同名文件请先改名。一次执行一个传输任务，底栏显示进度，按 `x` 取消。上传的进度在每个 OSS 分片成功后更新，初始校验阶段可能暂时显示 0%。
+
+### 连接播放器
+
+启动时后台检测本机播放器，优先选中已找到的程序。登录前也可按 `4` 查看结果，带 `●` 的项目已有程序路径。Windows 显示 PotPlayer、VLC 和 mpv，macOS 显示 Infuse、VLC 和 mpv，Linux 显示 VLC 和 mpv。只有 macOS 版会查找和调用本机 Infuse。
+
+安装或移动播放器后按 `r` 刷新。便携版可按 `e` 粘贴可执行文件或安装目录的绝对路径，macOS 也可以指定应用的 `.app` 路径。手动路径优先，清空输入并确认即可恢复自动检测。检测过程不会启动播放器。
+
+**本机播放** 在第 3 页启动服务，在第 4 页选好播放器。回到文件页选中媒体后按 `p` 直接播放，或按 `c` 复制文件 URL。按 `m` 把当前筛选结果中的音视频导出到会话文件旁的 `playlists` 目录，按 `a` 导出并在 PotPlayer、VLC 或 mpv 中打开。列表仅包含当前目录的媒体，不递归，也不包含密码、Cookie 或 CDN 签名。请保持服务运行，换端口后需重新导出。
+
+- **Windows** 优先读取当前用户和系统的 32 位、64 位注册表，检查 App Paths、厂商安装记录、文件关联和卸载项中的安装路径，再检查常见目录和 PATH。安装在其他盘符的 PotPlayer 可以通过注册记录找到。也可按 [Alt+F12 连接 WebDAV](https://www.appinn.com/potplayer-webdav-alist/)，主机填 `127.0.0.1`，端口按界面填写，路径为 `/`，关闭 SSL。
+- **macOS** 检查系统和当前用户的 Applications 目录，再通过 Spotlight 查询其他位置。Infuse 需要有效的应用包，按 `e` 可手动选择 `Infuse.app`。
+- **Infuse** 在同一可信网络内，先在第 3 页停止已有服务，按 `h` 选择电脑在此局域网的 IP，设置专用用户名和密码再启动。在手机或 Apple TV 的 [Infuse 添加文件或共享](https://support.firecore.com/hc/en-us/articles/215090977-Streaming-From-a-Mac-PC-or-NAS)，选择 WebDAV，填写第 4 页的主机、端口与路径以及刚设置的账号密码，保存后可收藏媒体目录。跨设备不能填写 `127.0.0.1`。在安装 Infuse 的 Mac 上也可用 `p` 调用 [Infuse 播放接口](https://support.firecore.com/hc/en-us/articles/215090997-API-for-Third-Party-Apps-Services)。
+- **VLC 和 mpv** 可以通过 PATH 或自定义路径直接调用。需要认证时，请在播放器内登录，或改用支持 WebDAV 认证的客户端。
+
+TUI 的 WebDAV 始终为只读中转。局域网 HTTP 没有传输加密，只在可信网络使用独立的 WebDAV 密码，不要使用夸克账号密码。请勿映射公网端口，或通过反向代理、隧道向公网提供服务。
+
+## 功能
+
+- **扫码登录**：终端二维码 + PNG 图片，每 2 秒轮询；已扫码待确认、过期自动换码、取消、超时都有明确提示。
+- **Cookie 导入**：`login --cookie` 或环境变量 `QUARK_COOKIE`，适合已经有浏览器登录态的场景。
+- **会话持久化**：默认保存到用户配置目录的 `quarkdav/session.json`，原子写入；服务运行中 Cookie 发生轮换时自动回写。
+- **WebDAV**：`PROPFIND`、`GET`、`HEAD`、`Range`、`MKCOL`、`PUT`（新建与同名覆盖）、`DELETE`、`MOVE`、`COPY`、`LOCK`/`UNLOCK`、`OPTIONS`。
+- **上传**：先算整文件 MD5/SHA1，支持夸克秒传；未命中秒传时走 OSS 分片直传。整个 PUT 先落到本地临时文件并确认完整接收，成功上传后才向 WebDAV 客户端返回成功。
+- **安全覆盖**：同名覆盖先把旧条目改成隐藏备份名，新内容上传失败时恢复旧文件名与内容；服务内部写操作串行化。
+- **大文件读取** 支持精确 Range、单段预取、短读续传、并发取链合并与过期签名刷新。默认 4 MiB 一段，播放器进度跳转时取消旧预取。
+- **媒体扫描** 中转模式下 HEAD 和 PROPFIND 使用列表元数据，常见视频、音频和字幕类型有固定映射。开始读取正文时才获取下载链接。
+- **访问范围** 仅允许本机回环或手动指定的私网 IP。私网必须启用 Basic Auth。本机模式和 TUI 禁用 302。
+- **隐私**：日志不输出 Cookie、`Authorization`、二维码 token、票据或下载签名。
+
+## 构建与测试
+
+要求 Go **1.23 或更高**。本项目在 Windows + Go 1.25.5 上构建和测试。
+
+```powershell
+go mod download
+go test ./... -count=1
+go vet ./...
+go build -trimpath -ldflags "-s -w" -o dist\quarkdav.exe ./cmd/quarkdav
+```
+
+已构建的 Windows 程序位于 [dist/quarkdav.exe](dist/quarkdav.exe)。
+
+## 命令行快速开始
+
+### 1. 登录
+
+```powershell
+.\dist\quarkdav.exe login
+```
+
+1. 终端会显示二维码，同时保存一份 PNG。默认路径是会话目录下的 `login-qr.png`（Windows 通常是 `%AppData%\quarkdav\login-qr.png`），可用 `--qr-out` 指定。
+2. 用夸克 App 扫码，并在手机上确认。
+3. 看到“登录成功，账号：…”后，会话写入 `%AppData%\quarkdav\session.json`（实际位置由系统 `UserConfigDir()` 决定）。二维码图片会在命令结束时删除。
+4. 等待扫码默认最多 5 分钟，可用 `--timeout 2m` 调整。二维码过期会自动换新码，最多刷新 3 次。
+
+检查会话：
+
+```powershell
+.\dist\quarkdav.exe whoami
+```
+
+导入已有 Cookie（值只用于本地请求，不会打印）：
+
+```powershell
+$env:QUARK_COOKIE = '完整 Cookie 请求头或 name=value; name2=value2'
+.\dist\quarkdav.exe login --cookie $env:QUARK_COOKIE
+Remove-Item Env:\QUARK_COOKIE
+```
+
+也可以直接用 `--cookie '...'`，但命令行参数可能进入 shell 历史，推荐环境变量或交互式扫码。
+
+会话文件是敏感凭据，权限应保持仅当前用户可读写（类 Unix 系统上程序会设为 `0600`）。不要把会话文件、二维码 PNG 或 Cookie 提交到版本库或发给别人。
+
+### 2. 启动 WebDAV
+
+```powershell
+.\dist\quarkdav.exe serve
+```
+
+默认监听 `127.0.0.1:8080`，仅本机回环地址可访问，此时不启用 Basic Auth。启动前会先用最小列表请求校验会话，失效时提示重新运行 `quarkdav login`。
+
+需要密码或局域网访问时：
+
+```powershell
+$env:QUARKDAV_USER = 'alice'
+$env:QUARKDAV_PASSWORD = '换成你自己的强密码'
+.\dist\quarkdav.exe serve --addr 127.0.0.1:8080 --read-only
+```
+
+`serve` 选项：
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--addr` | `127.0.0.1:8080` | 仅允许回环地址、`localhost` 或指定私网 IP。私网必须设置用户名和密码。拒绝空主机、`0.0.0.0`、`::`、其他主机名和公网 IP |
+| `--user` / `--password` | 空 | WebDAV Basic Auth 凭据；两者必须同时设置。推荐用环境变量 `QUARKDAV_USER` / `QUARKDAV_PASSWORD`，避免密码出现在进程参数里 |
+| `--session` | 用户配置目录 `quarkdav/session.json` | 登录会话文件路径 |
+| `--read-only` | 关闭 | 只读模式。`PUT`、`MKCOL`、`DELETE`、`MOVE`、`COPY`、`LOCK`、`UNLOCK`、`PROPPATCH` 等写方法统一返回 `403` |
+| `--temp-dir` | 系统临时目录 | 上传暂存目录；程序会以 `0700` 权限创建 |
+| `--quiet` | 关闭 | 不输出访问日志和内部错误日志 |
+| `--download-mode` | `relay` | 回环仅支持中转。`redirect` 仅在 CLI 显式绑定带认证的私网 IP 时可选 |
+| `--segment-mib` | `4` | 每个下载请求的分段上限，取值 1 到 32。也可用于 `tui` |
+| `--no-prefetch` | 关闭 | 显式禁用下一段预取。也可用于 `tui` |
+
+环境变量 `QUARK_COOKIE` 若存在，会**优先于**会话文件，适合临时覆盖；从该环境变量启动时不会把临时 Cookie 写回磁盘。正常从会话文件启动时，服务运行中 Cookie 轮换（例如 `__puus` 更新）会自动保存。
+
+> 如要在可信局域网连接 Infuse，设置好上述凭据后使用 `serve --addr 192.168.1.20:8080 --read-only`，示例 IP 需改成本机的局域网 IP。不要将服务对公网开放。
+
+### 3. 连接 WebDAV
+
+服务地址是 `http://127.0.0.1:8080/`。支持 Basic Auth 的 WebDAV 客户端都可以连接：
+
+- **rclone**：新建 `webdav` remote，URL 填 `http://127.0.0.1:8080/`，vendor 选 `other`，填写用户名/密码。
+- **RaiDrive / Cyberduck / WinSCP 等**：添加 WebDAV 连接，地址 `http://127.0.0.1:8080/`，按需填写 Basic Auth。
+- **Windows 资源管理器映射网络驱动器**：`net use X: http://127.0.0.1:8080 /user:alice`。Windows 自带的 WebClient 默认限制 HTTP 上的 Basic Auth，通常还需要调整 Windows 注册表/策略（例如允许非 HTTPS 的基本认证并启动 WebClient 服务）；不想改系统设置时，优先用 RaiDrive 或 rclone。
+
+用 curl 验证：
+
+```powershell
+# 只读检查（无认证的回环服务去掉 -u 参数）
+curl.exe -i -X PROPFIND -H "Depth: 1" -H "Content-Type: application/xml" `
+  --data '<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>' `
+  -u alice:secret http://127.0.0.1:8080/
+
+# 下载与分段读取
+curl.exe -u alice:secret http://127.0.0.1:8080/root.txt
+curl.exe -u alice:secret -H "Range: bytes=0-99" http://127.0.0.1:8080/root.txt
+
+# 上传（Close 后已经同步上传到夸克才返回）
+curl.exe -u alice:secret -T .\local.bin http://127.0.0.1:8080/docs/local.bin
+
+# 新建目录
+curl.exe -u alice:secret -X MKCOL http://127.0.0.1:8080/new-folder
+
+# 改名/移动（Destination 必须是绝对 URL）
+curl.exe -u alice:secret -X MOVE -H "Destination: http://127.0.0.1:8080/docs/renamed.bin" `
+  http://127.0.0.1:8080/docs/local.bin
+
+# 删除
+curl.exe -u alice:secret -X DELETE http://127.0.0.1:8080/docs/renamed.bin
+```
+
+## 行为说明
+
+### 路径与目录
+
+- 夸克按 FID 管理文件；WebDAV 路径通过逐级读取目录列表解析，目录列表有 5 秒缓存。所有写操作都会使缓存失效，并在改动前刷新相关目录，降低外部变更与缓存不一致的概率。
+- 列表中的 HTML 实体（如 `&amp;`）会解码为真实文件名。包含 `/`、NUL、`.`、`..` 或无法表示为单个路径段的名字不会暴露给 WebDAV。
+- 如果账号里同一目录出现两个同名条目，只暴露列表顺序中的第一个；WebDAV 路径无法同时寻址两个同名项。
+- 读取使用 `/1/clouddrive/file/sort` 分页直到服务器报告结束；分页终止优先参考响应 metadata 的 `_total`/`_count`，并带有防重复页保护。
+
+### 读取与下载
+
+- `GET`、`HEAD`、`Range` 由 `x/net/webdav` 的 `ServeContent` 驱动 `DownloadReader`。读取指针通过新的 Range 请求定位，不缓存完整文件。
+- 下载逻辑按官方桌面客户端 **7.7.5.1119** 复现：默认 User-Agent 带融合窗口后缀 `quark-cloud-drive/2.5.40 Channel/pckk_other_ch`；`POST /1/clouddrive/file/download` 发送 `support_error_code: ["41060"]`；发送 `fids` 后取 `data[0].download_url`。实测不带该桌面后缀（例如普通 Chrome UA 或只有 `QuarkPC/7.7.5.1119`）请求 6 GB 文件会得到 HTTP 400 / `code=23018 download file size limit`，带后缀即返回链接。
+- CDN Range 请求携带账号 Cookie 和官方 `Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0`，使用闭区间 `Range: bytes=start-end`，只接受 200/206。实测不带 Cookie 的 CDN 请求返回 412（Tengine）。
+- 默认 4 MiB 一段，读到本段一半时可提前建立下一段请求。每个读取器最多预开一段，不需要把整段读入内存。中断时从首个未交付字节继续，打开和恢复共用每段 3 次尝试预算。支持 Range 的 CDN 只收到播放器实际需要的区间，例如 `bytes=0-1` 仅请求两个字节。
+- 签名 URL 最多缓存 1024 项，不按固定 TTL 过期，而是复现官方 `checkDownloadUrlExpired()`：取 `auth_key=<数字>`（否则 `Expires=<数字>`），距该时间不足 1800 秒即视为过期；两个字段都不是数字时不会主动刷新，只依赖 CDN 拒绝后刷新。CDN 返回 401/403/412 时逐出缓存并重新请求 `/file/download`；网络错误、5xx 和上述认证类状态按官方 `retryThrow(fn, 2, 400)` 最多尝试 3 次（间隔 400ms）。404 映射为不存在；416 在越过已知文件尾部时当作 EOF。
+- 非成功 CDN 响应若 `Content-Type` 为 `application/xml`，只提取 `<Code>`；否则只报告 HTTP 状态与状态文本，不把响应体写入错误或日志。`code` 23018/38001/41060/25004 映射为 `ErrDownloadUnsupported`，并附带官方错误表的提示（如 `文件不支持下载`、`版权文件不支持下载`、`文件总大小超限`）。
+- 中转模式下，HEAD、PROPFIND、304 和无效 Range 不申请下载链接。GET 首字节前失败时，拒绝下载返回 403，上游失败返回 502，缺失返回 404，限流返回 429。HEAD 成功仅表明元数据可读。
+- 下载重定向逐跳校验：只允许 HTTPS（测试可显式 `AllowInsecure`），拒绝带 userinfo 的 URL。Cookie 只发送给 `quark.cn`、`*.quark.cn`、`uc.cn`、`*.uc.cn`；测试模式额外允许回环主机。跨域 CDN 重定向不会携带夸克 Cookie。
+
+### 中转和重定向
+
+TUI 和本机回环监听只允许 `relay` 模式。中转由本机负责携带夸克 Cookie、取链和重试，适合 Infuse、PotPlayer 等播放器。CLI 对本机的 `--download-mode redirect` 或 `302` 会明确报错。
+
+仅在 `serve` 显式绑定具体私网 IP 并设置认证时保留兼容选项 `--download-mode redirect`。它对非空文件的 GET 和 HEAD 返回 302，向客户端提供敏感的 CDN 签名链接。客户端需要自行携带有效的夸克 Cookie，常规播放器可能收到 403 或 412。使用中转即可避免将夸克凭据交给播放器。详见 [协议说明](docs/protocol.md#54-下载交付方式)。
+
+### 上传与覆盖
+
+- `PUT` 先写入 `--temp-dir` 下的本地临时文件；`Close` 时检查请求体是否完整读取到 EOF、长度是否等于 `Content-Length`，然后在写锁内上传。客户端中途断开、读取错误或不完整上传都不会调用上传接口，不会覆盖原文件。
+- 顺序写入暂存文件时同时计算 MD5 和 SHA1，避免再次通读磁盘。先请求 `upload/pre` 和 `update/hash`，秒传未命中才执行 OSS 分片上传，再按分片编号提交和调用 `upload/finish`。
+- 默认优先使用 `metadata.part_size`，缺省 10 MiB。大文件按需调大分片以控制在 10000 片内。文件达到 1 MiB 且存在多个分片时，最多 3 路并发，从文件区间流式读取，暂态故障只重试当前片。0 字节文件提交一个空片。
+- 覆盖同名文件时，旧条目先改名为 `.quarkdav-bak-<随机>`，上传成功后删除旧备份。如果上传失败，会尝试删除可能已部分出现的新条目并把旧条目改回原名；恢复也失败时，错误信息会给出备份名。成功路径不会留下备份，但极小窗口内其他客户端可能看到隐藏备份名。
+- 跨目录且同时改名的 `MOVE` 会先把源改名为唯一临时名，再移动、再改最终名，失败时尽量回滚；成功不会留下临时名。
+- `PUT` 成功返回 `201 Created`（这是 `x/net/webdav` 的行为，即使覆盖已有文件）。当库内部因 `io.Copy`、`Stat` 或 `Close` 失败想返回 `405` 时，本服务改写为 `502 Bad Gateway`，便于客户端识别上游失败。
+- 上传失败不会调用 OSS `AbortMultipartUpload`；未完成的分片上传会由对象存储按生命周期过期清理。
+
+### 锁、复制与只读
+
+- `LOCK`/`UNLOCK` 使用 `x/net/webdav` 的内存锁（进程内有效，重启后丢失）。对不存在的资源加锁时，库会创建一个空的锁文件，因此网盘中会出现一个 0 字节文件；这是库的 lock-null 资源实现。
+- `COPY` 由库递归读取源并写入目标，因此目录复制会产生对每个文件的上传；它不是服务端秒复制。`MOVE` 是真正的移动。
+- 只读模式在 HTTP 中间件层直接拒绝所有写方法为 `403`，同时文件系统层也做了只读检查。
+
+## 安全模型
+
+- 默认只监听回环，显式指定私网 IP 后必须认证。只接受来自回环地址和私网 IP 的连接，代理转发会改变实际来源，请勿通过任何公网入口转发本服务。
+- Basic Auth 比较使用恒定时间比较；密码不会打印。`serve` 启动信息只显示用户名，不显示密码。
+- CAS 登录、账号票据交换和下载重定向都限制在夸克/UC 可信主机或配置的 API Base（测试可允许回环 HTTP）；不会把 Cookie 发给任意外部重定向目标。
+- 回环和 TUI 禁用 302。CLI 私网重定向会把签名链接放入 `Location`，请谨慎使用。
+- OSS 上传请求使用不带 Cookie 的独立 HTTP 客户端，只带请求级 `Authorization`、Content-MD5、OSS 日期/回调头。
+- 会话文件原子写入、`0600` 权限（类 Unix）；API 错误只保留截断后的服务端消息，不包含查询串或请求头。
+- 请把 `session.json`、`QUARK_COOKIE` 和登录二维码当成账号密码同等保护。
+
+## 项目结构
+
+```text
+cmd/quarkdav/main.go          CLI 和 TUI 入口
+internal/tui/                 Bubble Tea 界面、登录、文件浏览、本机传输、服务和播放器
+pkg/quark/                    夸克私有 API SDK（可独立导入）
+  auth.go                     CAS 扫码、票据交换、会话校验、账号信息
+  session.go                  会话 JSON 原子读写
+  client.go                   HTTP 客户端、Cookie 传输、重试与缓存
+  cookies.go                  扁平 Cookie 存储（支持 302 上的 Set-Cookie）
+  files.go                    列表、分页、路径解析、创建/改名/移动/删除
+  transfer.go                 签名链接获取、CDN Range 与重试
+  download_reader.go          定位、按段预取与短读恢复
+  upload.go                   增量摘要、OSS 分片上传与签名
+  types.go / errors.go        数据结构与错误映射
+internal/dav/                 x/net/webdav 适配层
+  fs.go                       FileSystem：Stat/Mkdir/Rename/RemoveAll/OpenFile
+  handles.go                  目录句柄、远程下载文件、临时文件上传与覆盖恢复
+  handler.go                  Basic Auth、PUT 完整性跟踪、GET/HEAD 下载错误响应层、只读拦截、访问日志
+  redirect.go                 下载交付模式（relay 中转 / redirect 302）解析与重定向中间件
+internal/testquark/mock.go    内存夸克模拟服务（校验 OSS auth_meta 与提交 XML）
+docs/protocol.md              协议还原记录、接口清单与测试说明
+```
+
+## 测试
+
+```powershell
+go test ./... -count=1 -v
+go vet ./...
+```
+
+测试覆盖：
+
+- TUI 模拟扫码和 Cookie 登录、会话复用、目录浏览、筛选、新建、传输冲突与取消、校验失败清理、只读 WebDAV 和 M3U8 特殊字符。
+- 模拟 6 GiB 和 12 GiB 大文件的精确 Range、预取取消、短读恢复、并发取链、媒体库探测、分片并发与失败重试。
+- Cookie 解析、合并、删除/过期、回调；文件名解码/校验；错误映射；UUID 与 URL 安全辅助函数。
+- 扫码登录：未扫码 → 已扫码 → 确认、过期自动换码、手机取消、302 多跳 Cookie 合并、flush/list 下发 `__puus`、会话读写。
+- 列表分页、HTML 实体、同名去重、缓存失效、嵌套路径、创建/改名/移动（含异步任务）/删除。
+- 下载：官方桌面 UA 门槛（普通 Chrome UA 在模拟服务中得到 23018，默认 UA 成功）、`support_error_code`、链接复用与过期边界、顺序 Range 分段、Seek（Start/Current/End）、CDN 403 后刷新链接、CDN 必须携带 Cookie 且收到官方 `Cache-Control`、302 重定向、异步任务嵌套 `download_url`、服务器忽略 Range 时的回退。
+- 上传：多分片、0 字节、带/不带 callback、字符串/对象形式 `auth_info`、秒传、OSS 失败不发布。模拟服务会按收到的请求重新计算 `auth_meta`、校验 `Content-MD5`、callback 原文与分片 ETag。
+- HTTP WebDAV 集成：Basic Auth、PROPFIND、GET/HEAD/Range、下载链接被拒（23018 → 403 带官方提示）、CDN 首字节前失败（→ 502 而非 206 0 字节）、错误日志与访问日志状态一致、MKCOL、PUT 新建/覆盖/空文件、上游失败 502 与恢复、截断 PUT 不发布、MOVE/COPY/DELETE、LOCK/UNLOCK、只读拒绝。
+- 下载交付模式：CLI 模式解析、302 响应（GET/HEAD/Range、缓存链接复用、不访问 CDN、日志不泄露签名 URL）、跟随 302 后带 Cookie 直连 CDN、未认证请求不取链、目录/空文件/缺失路径保持原语义、取链失败的状态映射、`relay` 模式仍由服务器转发正文。
+
+**验证范围** 本版使用本地模拟网盘、CDN 和 OSS 服务进行集成测试，未在真实账号或播放器设备上测量吞吐与兼容性。旧版的实际账号下载验证记录见 [协议说明](docs/protocol.md)。
+
+## 已知限制
+
+- 夸克私有接口可能变化；若列表/上传字段变化，请按 [docs/protocol.md](docs/protocol.md) 更新 SDK 并运行测试。
+- 下载的桌面 UA 后缀、`support_error_code` 与 CDN 校验规则来自官方客户端 7.7.5.1119；若夸克升级客户端或调整灰度策略，需要以新版本重新核对。用普通浏览器 UA 或自行去掉后缀会导致大文件下载被拒（23018）。
+- 302 重定向模式依赖客户端自行携带夸克 Cookie 访问 CDN；普通 WebDAV 客户端若无法做到，请使用默认的 `relay` 模式。302 模式下服务端无法观察 CDN 的提前拒绝，链接刷新依赖 `auth_key`/`Expires` 的提前 1800 秒判断。
+- `DownloadReader` 支持一次传输内的短读恢复，未保存跨进程的断点记录。若 CDN 忽略 Range，起点超过 4 MiB 的跳转会返回错误，以免从头下载数 GiB。
+- 未实现分享、配额查询/扩容、回收站、加密空间/保险箱、离线下载、跨重启断点续传。
+- 上传必须先在本地临时目录落盘，单个 PUT 的临时占用等于请求体大小；`PUT` 返回前已同步完成整文件上传，因此超大文件在客户端看来耗时较长。
+- 不支持随机写、追加写、`Content-Range` 分块 PUT 或 `PROPPATCH` 自定义属性；适合普通文件的上传下载挂载，不是完整块存储。
+- 目录列表有短期缓存；其他客户端刚做的改动最多需等待缓存过期，或触发一次写操作/重新读取后才可见。
+- 锁只存在进程内。服务重启、多实例同时挂载同一账号时，不保证跨实例锁一致性。
+- 真实上传依赖 `upload/pre` 返回旧式 OSS 字段（`upload_id`/`obj_key`/`upload_url`/`bucket`/`auth_info`）。若服务端改为纯 PDS 新协议，上传会返回明确的“不支持的布局”错误，需要适配。
+- Windows WebClient 对 HTTP Basic Auth 的限制属于系统行为，必要时用第三方 WebDAV 客户端或在前方加 HTTPS。
+
+## 逆向与致谢
+
+下载与响应逻辑只以下列本机官方桌面客户端为准：**7.7.5.1119** 的 `quark.dll`（`QuarkPC/7.7.5.1119`、`Chrome/144.0.7559.86`）与 `Resources/app.asar` 解包后的 `main.js`/`index.js`。其中 `generateUserAgentForFusionQuantumWindow()` 给出融合窗口 UA 后缀；`fileDownloadApi`、`getDownloadFileInfo`、`updateDownloadUrl`、`checkDownloadUrlExpired`、`downloadAtomicity`、`downloadPart`、`multipartDownload` 及传输响应函数给出请求字段、过期判断、CDN 头、分片、重试与错误处理；错误表给出业务码对应的中文提示。相关字段均在真实账号上对同一大文件做过对照验证。本项目是独立的 Go 实现，未将任何第三方下载实现作为依据，也不包含任何真实账号 Cookie。测试替身与协议说明见 [docs/protocol.md](docs/protocol.md)。
+
+界面使用 Bubble Tea、Bubbles 和 Lip Gloss，WebDAV 使用 `golang.org/x/net/webdav`。依赖与版本见 [go.mod](go.mod)，项目许可证见 [LICENSE](LICENSE)。

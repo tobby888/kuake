@@ -1,0 +1,394 @@
+package quark
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+const (
+	rootFID       = "0"
+	listPageSize  = 100
+	maxListPages  = 10000
+	taskPollEvery = 500 * time.Millisecond
+	taskMaxPolls  = 600 // five minutes for very large folder operations
+)
+
+// ValidateName checks a name that will become a single remote path segment.
+func ValidateName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("%w: %q", ErrInvalidName, name)
+	}
+	if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return fmt.Errorf("%w: control character in name", ErrInvalidName)
+	}
+	return nil
+}
+
+// ListDir returns all children of a directory, fetching pages until the server
+// reports the end. Results are cached briefly to keep WebDAV PROPFIND cheap;
+// every write performed by this package invalidates the cache.
+func (c *Client) ListDir(ctx context.Context, dirFID string) ([]FileItem, error) {
+	dirFID = strings.TrimSpace(dirFID)
+	if dirFID == "" {
+		dirFID = rootFID
+	}
+	now := time.Now()
+	if c.opts.CacheTTL > 0 {
+		c.cacheMu.RLock()
+		entry, ok := c.dirCache[dirFID]
+		c.cacheMu.RUnlock()
+		if ok && now.Before(entry.expires) {
+			return append([]FileItem(nil), entry.items...), nil
+		}
+	}
+
+	items, err := c.fetchDirPages(ctx, dirFID)
+	if err != nil {
+		return nil, err
+	}
+	if c.opts.CacheTTL > 0 {
+		c.cacheMu.Lock()
+		c.dirCache[dirFID] = dirCacheEntry{
+			items:   append([]FileItem(nil), items...),
+			expires: time.Now().Add(c.opts.CacheTTL),
+		}
+		c.cacheMu.Unlock()
+	}
+	return append([]FileItem(nil), items...), nil
+}
+
+func (c *Client) fetchDirPages(ctx context.Context, dirFID string) ([]FileItem, error) {
+	var all []FileItem
+	seenFID := make(map[string]struct{})
+	seenName := make(map[string]struct{})
+	fetched := 0
+	lastSignature := ""
+	for page := 1; page <= maxListPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		q := url.Values{}
+		q.Set("pdir_fid", dirFID)
+		q.Set("_page", strconv.Itoa(page))
+		q.Set("_size", strconv.Itoa(listPageSize))
+		q.Set("_fetch_total", "1")
+		q.Set("_fetch_sub_dirs", "0")
+		q.Set("_sort", "file_type:asc,updated_at:desc")
+		env, err := c.doJSON(ctx, http.MethodGet, "/1/clouddrive/file/sort", q, nil)
+		if err != nil {
+			return nil, fmt.Errorf("list folder %s page %d: %w", dirFID, page, err)
+		}
+		if len(env.Data) == 0 || string(env.Data) == "null" {
+			return nil, fmt.Errorf("list folder %s page %d: response has no data", dirFID, page)
+		}
+		var data struct {
+			List json.RawMessage `json:"list"`
+		}
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return nil, fmt.Errorf("decode folder %s page %d: %w", dirFID, page, err)
+		}
+		pageItems, err := decodeFileItems(data.List)
+		if err != nil {
+			return nil, fmt.Errorf("decode folder %s page %d list: %w", dirFID, page, err)
+		}
+		meta := decodeListMetadata(env.Metadata)
+		addedOnPage := 0
+		for _, item := range pageItems {
+			name := CleanFileName(item.FileName)
+			if name == "" || item.FID == "" {
+				continue
+			}
+			item.FileName = name
+			if item.PdirFID == "" {
+				item.PdirFID = dirFID
+			}
+			if _, dup := seenFID[item.FID]; dup {
+				continue
+			}
+			if _, dup := seenName[name]; dup {
+				// A WebDAV path cannot address two entries with the same name.
+				// Quark normally renames duplicates on upload; if an account
+				// already contains one, keep the first (newest-first ordering).
+				continue
+			}
+			seenFID[item.FID] = struct{}{}
+			seenName[name] = struct{}{}
+			all = append(all, item)
+			addedOnPage++
+		}
+		fetched += len(pageItems)
+		if len(pageItems) == 0 {
+			break
+		}
+		if meta.Total > 0 && int64(fetched) >= meta.Total {
+			break
+		}
+		// The server may cap a page below our requested _size. Prefer its
+		// reported page count; without metadata, the requested size is the
+		// only signal available.
+		if meta.Count > 0 {
+			if int64(len(pageItems)) < meta.Count {
+				break
+			}
+		} else if len(pageItems) < listPageSize {
+			break
+		}
+		// Defensive guard against a server that ignores _page and repeats the
+		// same page forever. Do not use "no new unique entries" here: a real
+		// page can consist solely of duplicate names that the API still counts
+		// toward _total.
+		signature := pageItems[0].FID + "|" + pageItems[len(pageItems)-1].FID + "|" + strconv.Itoa(len(pageItems))
+		if signature == lastSignature && addedOnPage == 0 {
+			break
+		}
+		lastSignature = signature
+		if page == maxListPages {
+			return nil, fmt.Errorf("list folder %s exceeded %d pages", dirFID, maxListPages)
+		}
+	}
+	return all, nil
+}
+
+// SplitPath normalizes a slash-separated remote path into non-empty segments.
+func SplitPath(name string) []string {
+	cleaned := path.Clean("/" + strings.ReplaceAll(name, "\\", "/"))
+	if cleaned == "/" || cleaned == "." {
+		return nil
+	}
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "" {
+		return nil
+	}
+	return strings.Split(cleaned, "/")
+}
+
+// StatPath resolves a remote path to its entry by walking directory listings.
+func (c *Client) StatPath(ctx context.Context, remotePath string) (FileItem, error) {
+	segments := SplitPath(remotePath)
+	if len(segments) == 0 {
+		return FileItem{FID: rootFID, Dir: true, File: boolPtr(false)}, nil
+	}
+	parentFID := rootFID
+	for i, seg := range segments {
+		items, err := c.ListDir(ctx, parentFID)
+		if err != nil {
+			return FileItem{}, err
+		}
+		found := false
+		for _, item := range items {
+			name := CleanFileName(item.FileName)
+			if name == "" || name != seg {
+				continue
+			}
+			if i == len(segments)-1 {
+				item.FileName = name
+				return item, nil
+			}
+			if !item.IsDir() {
+				return FileItem{}, fmt.Errorf("%w: %s", ErrNotFound, remotePath)
+			}
+			parentFID = item.FID
+			found = true
+			break
+		}
+		if !found {
+			return FileItem{}, fmt.Errorf("%w: %s", ErrNotFound, remotePath)
+		}
+	}
+	return FileItem{}, fmt.Errorf("%w: %s", ErrNotFound, remotePath)
+}
+
+// FindChild returns the named child of parentFID, or ErrNotFound.
+func (c *Client) FindChild(ctx context.Context, parentFID, name string) (FileItem, error) {
+	items, err := c.ListDir(ctx, parentFID)
+	if err != nil {
+		return FileItem{}, err
+	}
+	for _, item := range items {
+		clean := CleanFileName(item.FileName)
+		if clean == name {
+			item.FileName = clean
+			return item, nil
+		}
+	}
+	return FileItem{}, fmt.Errorf("%w: %s", ErrNotFound, path.Join("/", name))
+}
+
+// CreateFolder creates one folder below parentFID and returns its FID.
+func (c *Client) CreateFolder(ctx context.Context, parentFID, name string) (string, error) {
+	if parentFID == "" {
+		parentFID = rootFID
+	}
+	if err := ValidateName(name); err != nil {
+		return "", err
+	}
+	payload := map[string]any{
+		"pdir_fid":      parentFID,
+		"file_name":     name,
+		"dir_path":      "",
+		"dir_init_lock": false,
+	}
+	env, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file", nil, payload)
+	c.invalidateAll()
+	if err != nil {
+		return "", fmt.Errorf("create folder %q: %w", name, err)
+	}
+	var data struct {
+		FID string `json:"fid"`
+	}
+	if len(env.Data) > 0 {
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return "", fmt.Errorf("decode create folder response: %w", err)
+		}
+	}
+	if data.FID != "" {
+		return data.FID, nil
+	}
+	// Some responses omit fid; resolve it from a fresh listing.
+	if item, err := c.FindChild(ctx, parentFID, name); err == nil {
+		return item.FID, nil
+	}
+	return "", errors.New("create folder response missing fid")
+}
+
+// RenameFID changes the display name of a file or folder in place.
+func (c *Client) RenameFID(ctx context.Context, fid, newName string) error {
+	if strings.TrimSpace(fid) == "" {
+		return errors.New("rename requires fid")
+	}
+	if err := ValidateName(newName); err != nil {
+		return err
+	}
+	payload := map[string]any{"fid": fid, "file_name": newName}
+	_, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file/rename", nil, payload)
+	c.invalidateAll()
+	if err != nil {
+		return fmt.Errorf("rename %s: %w", fid, err)
+	}
+	return nil
+}
+
+// MoveFID moves a file or folder into another parent and waits for the task.
+func (c *Client) MoveFID(ctx context.Context, fid, toParentFID string) error {
+	if strings.TrimSpace(fid) == "" {
+		return errors.New("move requires fid")
+	}
+	if toParentFID == "" {
+		toParentFID = rootFID
+	}
+	payload := map[string]any{
+		"action_type":  1,
+		"to_pdir_fid":  toParentFID,
+		"filelist":     []string{fid},
+		"exclude_fids": []string{},
+	}
+	err := c.runFIDTask(ctx, "/1/clouddrive/file/move", payload, []string{fid})
+	c.invalidateAll()
+	c.evictDownloadLink(fid)
+	return err
+}
+
+// DeleteFID deletes a file or folder (recursively for folders) and waits for
+// the asynchronous task to finish.
+func (c *Client) DeleteFID(ctx context.Context, fid string) error {
+	if strings.TrimSpace(fid) == "" {
+		return errors.New("delete requires fid")
+	}
+	if fid == rootFID {
+		return errors.New("cannot delete the drive root")
+	}
+	payload := map[string]any{
+		"action_type":  2,
+		"filelist":     []string{fid},
+		"exclude_fids": []string{},
+	}
+	err := c.runFIDTask(ctx, "/1/clouddrive/file/delete", payload, []string{fid})
+	c.invalidateAll()
+	for _, id := range []string{fid} {
+		c.evictDownloadLink(id)
+	}
+	return err
+}
+
+func (c *Client) runFIDTask(ctx context.Context, endpoint string, payload any, fids []string) error {
+	env, err := c.doJSON(ctx, http.MethodPost, endpoint, nil, payload)
+	if err != nil {
+		return err
+	}
+	var data struct {
+		TaskID string `json:"task_id"`
+		Finish bool   `json:"finish"`
+	}
+	if len(env.Data) > 0 {
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return fmt.Errorf("decode task response: %w", err)
+		}
+	}
+	if data.TaskID != "" && !data.Finish {
+		if err := c.WaitTask(ctx, data.TaskID); err != nil {
+			return err
+		}
+	}
+	for _, fid := range fids {
+		c.evictDownloadLink(fid)
+	}
+	return nil
+}
+
+// WaitTask polls /task until the async operation succeeds or fails.
+func (c *Client) WaitTask(ctx context.Context, taskID string) error {
+	if strings.TrimSpace(taskID) == "" {
+		return errors.New("task_id is empty")
+	}
+	for retryIdx := 0; retryIdx < taskMaxPolls; retryIdx++ {
+		q := url.Values{}
+		q.Set("task_id", taskID)
+		q.Set("retry_index", strconv.Itoa(retryIdx))
+		env, err := c.doJSON(ctx, http.MethodGet, "/1/clouddrive/task", q, nil)
+		if err != nil {
+			return fmt.Errorf("poll task %s: %w", taskID, err)
+		}
+		var st struct {
+			Status   int    `json:"status"`
+			Finish   bool   `json:"finish"`
+			Finished bool   `json:"finished"`
+			Message  string `json:"message"`
+			Msg      string `json:"msg"`
+		}
+		if len(env.Data) > 0 {
+			if err := json.Unmarshal(env.Data, &st); err != nil {
+				return fmt.Errorf("decode task %s status: %w", taskID, err)
+			}
+		}
+		if st.Status == 2 || st.Finish || st.Finished {
+			return nil
+		}
+		if st.Status == 3 || st.Status < 0 {
+			msg := st.Message
+			if msg == "" {
+				msg = st.Msg
+			}
+			return fmt.Errorf("task %s failed (status=%d): %s", taskID, st.Status, trimForError(msg, 200))
+		}
+		if err := sleepWithContext(ctx, taskPollEvery); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("task %s did not finish after %d polls", taskID, taskMaxPolls)
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// HTMLUnescape is exposed for callers that need to normalize names from older
+// desktop payloads. API responses already pass through CleanFileName.
+func HTMLUnescape(s string) string { return html.UnescapeString(s) }

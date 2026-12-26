@@ -1,0 +1,594 @@
+# 协议还原与实现说明
+
+本文记录 `quarkdav` 使用的夸克网盘私有接口、登录流程、OSS 上传签名和 WebDAV 行为。夸克可能随时调整这些非公开接口。官方客户端和真实账号的观察记录来自项目原有文档。本次传输与播放器优化通过本地测试替身验证，未用真实夸克账号、Infuse 或 PotPlayer 实机复测。
+
+## 1. 证据来源与还原方法
+
+- **历史下载协议记录**来自官方桌面客户端 7.7.5.1119 的 `quark.dll` 与 `Resources/app.asar`。其中 `main.js` 的 `generateUserAgentForFusionQuantumWindow()` 给出 UA 后缀，渲染进程中的 `fileDownloadApi`、`getDownloadFileInfo`、`updateDownloadUrl`、`checkDownloadUrlExpired`、`downloadAtomicity` 与 `downloadPart` 描述取链、过期、CDN 请求和重试规则。
+- **历史登录和上传记录**来自官方桌面客户端 7.7.0.1113 与网页登录脚本，覆盖 CAS 扫码、换票、Cookie 轮换、预上传、秒传和 OSS 签名。
+- **当前实现与验证范围**见 §5 至 §9。媒体类型、精确区间、提前请求下一段、短读恢复和上传并发均为网关自身的策略。测试使用 `internal/testquark`、`httptest` 和自定义 HTTP 传输层模拟上游行为。
+
+## 2. 公共约定
+
+默认主机：
+
+| 用途 | Base |
+| --- | --- |
+| Drive API | `https://drive-pc.quark.cn` |
+| CAS 登录 | `https://uop.quark.cn` |
+| Pan / 账号 | `https://pan.quark.cn` |
+
+Drive 请求最终拼成 `Base + /1/clouddrive/...`，默认自动补 query：
+
+```text
+pr=ucpro&fr=pc&uc_param_str=
+```
+
+请求头：
+
+```text
+Accept: application/json, text/plain, */*
+Origin: https://pan.quark.cn
+Referer: https://pan.quark.cn/
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) QuarkPC/7.7.5.1119 Chrome/144.0.7559.86 Safari/537.36 quark-cloud-drive/2.5.40 Channel/pckk_other_ch
+Content-Type: application/json   # 有 JSON body 时
+```
+
+默认 User-Agent 复现官方客户端 7.7.5.1119 的 Cloud Drive 渲染窗口。native UA 含 `QuarkPC/7.7.5.1119`、`Chrome/144.0.7559.86`；打包版由 `generateUserAgentForFusionQuantumWindow()` 追加：
+
+```text
+quark-cloud-drive/${isPackaged ? "2.5.40" : "1.0.0"} Channel/${"pckk@other_ch".replace(/^(\w+?)@/,"$1_")}
+= quark-cloud-drive/2.5.40 Channel/pckk_other_ch
+```
+
+项目历史对照表明，`/1/clouddrive/file/download` 曾按桌面 UA 后缀判断大文件请求。可用 `Options.UserAgent` 覆盖 UA。历史样本见 §5。
+
+业务响应通常为：
+
+```json
+{
+  "status": 200,
+  "code": 0,
+  "message": "ok",
+  "data": {},
+  "metadata": {}
+}
+```
+
+`code == 0` 视为业务成功。`status` 在不同端点可能为 200、2000000 或省略。错误消息可能放在 `message` 或 `msg`。
+
+### 错误映射
+
+| 条件 | Go 哨兵 | 说明 |
+| --- | --- | --- |
+| `code` 31001 / 31004，或 HTTP 401 | `ErrAuthExpired` | 登录失效；WebDAV 层映射为权限错误并提示重新登录 |
+| `code` 14013 / 21001，或 HTTP 404 | `ErrNotFound` | WebDAV 映射 `os.ErrNotExist` |
+| `code` 23008 | `ErrConflict` | 同名冲突；映射 `os.ErrExist` |
+| `code` 14012 | `ErrInvalidName` | 非法文件名；映射 `os.ErrInvalid` |
+| `code` 32003 | `ErrQuotaExceeded` | 配额不足 |
+| `code` 32004 | `ErrTooLarge` | 单文件超限 |
+| `code` 429 或 HTTP 429 | `ErrRateLimited` | 被限流 |
+| `code` 23018 / 38001 / 41060 / 25004 | `ErrDownloadUnsupported` | 下载被策略拒绝；官方错误表提示依次为 `文件不支持下载`、`文件不支持下载`、`版权文件不支持下载`、`文件总大小超限`（41060 标记 `breakRetry`） |
+
+`APIError` 额外保存官方错误表的 `Tip`（如 23018 → `文件不支持下载`、23005 → `下载失败，请稍后重试`、25008 → 下载链接失效、31001 → `请重新登录`）；`APIError.Error()` 按 `code=…: <Tip>: <服务端 message>` 输出，不包含 query、Cookie、签名 URL 或原始响应体。消息会压缩空白并截断到 300 字符。
+
+### 请求重试策略
+
+- Drive API 的单次调用最多尝试 3 次。GET 遇到网络错误或 5xx 时，分别等待约 300 ms、600 ms 后重试。POST 遇到网络错误直接返回，以降低重复写入的风险。
+- 遇到 429 时解析 `Retry-After` 给出的秒数或 HTTP 日期。缺少可用值时，首次等待 500 ms，再次等待 1 s。要求等待超过 30 秒或已用完尝试次数时返回 `ErrRateLimited`。
+- 如果 401 响应触发 Cookie 更新，允许额外校验一次，仍受总次数限制。
+- 默认 HTTP 客户端关闭自动跳转。需要跟随的登录和 CDN 请求逐跳校验目标。
+- 下载 CDN 和上传 OSS 有各自的重试策略，分别见 §5.1 和 §6.5。
+
+## 3. 登录
+
+### 3.1 二维码 token
+
+```http
+GET https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2&request_id=<uuid-v4>
+```
+
+成功响应：
+
+```json
+{"status":2000000,"data":{"members":{"token":"<short-lived-qr-token>"}}}
+```
+
+必须合并响应上的 `Set-Cookie`（例如 `_UP_SESSION`），随后轮询会带上它。
+
+二维码内容：
+
+```text
+https://su.quark.cn/4_eMHBJ?<url.Values.Encode()>
+```
+
+参数：
+
+```text
+token=<qr-token>
+client_id=532
+ssb=weblogin
+uc_param_str=
+uc_biz_str=S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0
+```
+
+### 3.2 轮询
+
+```http
+GET https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken?client_id=532&v=1.2&request_id=<uuid>&token=<qr-token>
+```
+
+每 2 秒一次；总超时由 CLI `--timeout` 控制（默认 5 分钟）。状态：
+
+| `status` | 含义 | 客户端动作 |
+| --- | --- | --- |
+| `2000000` | 已确认 | 读取 `data.members.service_ticket` 换票 |
+| `50004001` | 等待扫码 | 继续轮询；状态变化时提示一次 |
+| `50004003` | 已扫码，等待手机确认 | 提示用户确认；继续轮询 |
+| `50004002` | 二维码过期 | 提示并自动申请新 token/二维码（默认最多 3 次刷新） |
+| `50004004` | 手机取消 | 终止并报错 |
+| 其他 | 失败 | 报错，保留截断后的 service message |
+
+短暂的网络错误最多连续容忍 3 次；上下文取消/超时立即结束。CLI 只打印状态变化，不打印 token 或 ticket。
+
+### 3.3 票据换 Cookie
+
+```http
+GET https://pan.quark.cn/account/info?st=<service_ticket>&lw=scan
+```
+
+**关键点**：该请求可能先返回 302，且在 302 响应上 `Set-Cookie`（例如 `__pus`）。因此必须手动逐跳跟随（最多 8 跳），每一跳都合并 `Set-Cookie`，并校验下一跳的目标是可信夸克/UC 主机（或配置的 API Base；测试模式允许回环 HTTP）。最终 JSON 可能是：
+
+```json
+{"success":true,"data":{"nickname":"..."}}
+```
+
+或：
+
+```json
+{"status":200,"code":0,"data":{"nickname":"..."}}
+```
+
+随后进行 best-effort 补充调用（忽略单个失败，最终以列表验证为准）：
+
+- `GET https://pan.quark.cn/account/user_login_method_info?fr=pc&platform=pc`
+- `GET https://drive-pc.quark.cn/1/clouddrive/auth/pc/flush?pr=ucpro&fr=pc&uc_param_str=`
+- `GET https://pan.quark.cn/` 与 `https://uop.quark.cn/`
+
+最后发起最小列表请求验证：
+
+```http
+GET /1/clouddrive/file/sort?pdir_fid=0&_page=1&_size=1&_fetch_total=1&pr=ucpro&fr=pc&uc_param_str=
+```
+
+即使前面没有拿到 `__puus`，该请求也可能在响应中下发它；`doJSON` 会合并 Set-Cookie。验证成功后要求 Cookie 存储中至少存在 `__puus`、`__pus`、`ctoken` 之一，否则报错。
+
+### 3.4 会话存储
+
+`Session` JSON：
+
+```json
+{
+  "cookie": "name=value; name2=value2",
+  "nickname": "可选",
+  "saved_at": "2026-01-01T00:00:00Z"
+}
+```
+
+- 默认路径：`os.UserConfigDir()/quarkdav/session.json`（Windows 通常在 `%AppData%\quarkdav\session.json`）。
+- 写入：同目录临时文件、`0600`、`Sync`、重命名原子替换；Windows 重命名失败时移除旧文件后重试一次。
+- `serve` 启动校验成功后会把可能轮换的 Cookie 回写；运行中通过 `CookieStore.SetOnChange` 串行化回写。
+- `QUARK_COOKIE` 环境变量覆盖会话文件时不回写；`whoami` 从会话文件读取且账号接口返回昵称时会更新缓存昵称。
+
+## 4. 目录与文件操作
+
+### 4.1 列表
+
+```http
+GET /1/clouddrive/file/sort?pdir_fid=<fid>&_page=<n>&_size=100&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,updated_at:desc
+```
+
+响应 `data.list[]` 条目字段（项目使用的子集）：
+
+```text
+fid, file_name, pdir_fid, size, dir, file, md5, sha1, updated_at, l_updated_at, created_at, ...
+```
+
+- 分页：从 `_page=1` 开始，直到空页、达到 metadata `_total`、`_count` 表明末页、无 metadata 时不足请求页大小，或检测到重复页签名。最多 10000 页。
+- `file_name` 可能含 HTML 实体，使用 `html.UnescapeString`；空名、`.`、`..`、含 `/` 或 NUL 的条目被跳过。
+- 同 FID 去重；同名条目只保留首个（WebDAV 路径不能表示两个同名资源）。
+- 目录列表缓存默认 5 秒，按 FID 存；`InvalidateCache`/写操作后清空，下载链接有独立缓存。
+
+### 4.2 创建目录
+
+```http
+POST /1/clouddrive/file
+Content-Type: application/json
+
+{"pdir_fid":"<parent-fid>","file_name":"<name>","dir_path":"","dir_init_lock":false}
+```
+
+响应 `data.fid`；若缺失则强制刷新列表按名称查找。业务冲突码 23008 映射为 `ErrConflict`。
+
+### 4.3 改名
+
+```http
+POST /1/clouddrive/file/rename
+
+{"fid":"<fid>","file_name":"<new-name>"}
+```
+
+### 4.4 移动
+
+```http
+POST /1/clouddrive/file/move
+
+{"action_type":1,"to_pdir_fid":"<parent-fid>","filelist":["<fid>"],"exclude_fids":[]}
+```
+
+响应可能为 `{task_id, finish}`。若 `task_id` 非空且未完成，轮询任务直到成功/失败。
+
+### 4.5 删除（递归）
+
+```http
+POST /1/clouddrive/file/delete
+
+{"action_type":2,"filelist":["<fid>"],"exclude_fids":[]}
+```
+
+同样可能返回任务。项目把目录删除交给服务端递归处理。
+
+### 4.6 异步任务
+
+```http
+GET /1/clouddrive/task?task_id=<id>&retry_index=<0-based>
+```
+
+`data.status == 2` 或 `data.finish == true` 或 `data.finished == true` 视为完成；`status == 3` 或 `< 0` 失败；其他状态每 500ms 重试，最多 600 次。失败消息取 `data.message` 或 `data.msg`。
+
+## 5. 下载
+
+网关沿用历史记录中的取链字段与 Cookie 发送范围，使用面向顺序读取和随机定位的流式传输策略。
+
+### 5.0 取链请求
+
+```http
+POST /1/clouddrive/file/download
+User-Agent: <§2 的官方桌面 UA，含 quark-cloud-drive/2.5.40 Channel/pckk_other_ch>
+Content-Type: application/json
+
+{"fids":["<fid>"],"support_error_code":["41060"]}
+```
+
+官方 renderer 的 `getDownloadFileInfo()` / `fileDownloadApi()` / `updateDownloadUrl()` 都以 `fids` 数组取链，并带 `support_error_code: ["41060"]`，让版权受限文件以业务码 41060 显式返回（错误表标记 `breakRetry: true`，提示 `版权文件不支持下载`）。官方在隐私空间或加速下载时还可能附加 `token`、`parse_mode`、`speedup_session`、`fids_token`/`pwd_id`/`stoken` 等字段，并带 `X-U-Drive-Secret-Auth`（来自 native 隐私服务，普通网盘文件为空）；本项目的 WebDAV 挂载不使用这些场景，只发送最小字段。
+
+正常直接响应形态：
+
+```json
+{"status":200,"code":0,"data":[{"fid":"...","download_url":"https://dl-pc-zb.drive.quark.cn/...","size":6025958076,"range_size":20485760,"md5":"..."}]}
+```
+
+官方按 `data[0]` 取 `download_url`、`size` 与 `range_size`；`data` 为空数组时报 `NO_FILE_INFO`。
+
+**历史 UA 对照**使用一个 6,025,958,076 字节的 MP4 文件。使用普通 Chrome UA 或只带 `QuarkPC/7.7.5.1119` 的 UA 时得到 HTTP 400 和 `code=23018`，加入桌面后缀后得到 HTTP 200 和 `code=0`。官方错误表将 23018 映射为“文件不支持下载”。
+
+为兼容历史上出现过的异步/嵌套形态，本项目保留递归查找与 `task_id` 轮询作为回退：
+
+- `data.download_url`
+- `data.task_resp.data[].download_url`
+- `data.list[].download_url`
+- `data.data[].download_url`
+
+项目递归查找 `download_url`，并在对象自身取 `size`/`file_size`。
+
+### 5.1 CDN 请求
+
+```text
+GET <download_url>
+Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0
+Cookie: <账号 Cookie>
+Referer: https://pan.quark.cn/
+Origin: https://pan.quark.cn
+User-Agent: <§2 的官方桌面 UA>
+Accept: */*
+Accept-Encoding: identity
+Range: bytes=<start>-<end>   # 或 bytes=<start>-
+```
+
+- `Range` 使用闭区间，末字节为内部排他上界减一。生产环境只接受 HTTPS，拒绝空主机和含用户信息的 URL。测试可显式启用 `AllowInsecure`。
+- 服务端最多手动跟随 6 次 CDN 重定向。每一跳重新验证 URL，仅向 `quark.cn`、`uc.cn` 及其子域附带账号 Cookie。测试模式额外允许回环地址。这与 WebDAV 客户端收到 302 的交付模式互相独立。
+- 每个客户端按 FID 缓存最多 1024 个签名链接。先提取 `auth_key=(\d+)`，匹配不到再尝试 `Expires=(\d+)`。当前时间距该 Unix 秒值不足或等于 1800 秒即刷新。两者均无数字时，等待 CDN 拒绝后再刷新。
+- 同一 FID 同时取链时共享一次请求。等待者可独立取消。发起者的请求因拖动播放位置被取消时，仍在等待的请求可重新取链。迟到的拒绝响应只能逐出它使用的旧链接。
+- 每段最多尝试 3 次，间隔 400 ms。打开连接时的网络错误、401/403/412、5xx 和意外的 416 与读取途中的中断共用该次数。401/403/412 会触发重新取链。404、429 和其他不可重试的 4xx 立即返回，取消后停止等待。
+- 206 应带合法的 `Content-Range`。校验起止偏移、已知总大小和响应长度，拒绝非 `identity` 的内容编码。416 在请求起点已到达已知文件末尾时视为 EOF。
+- CDN 忽略 Range 返回 200 时，若起点在前 4 MiB 内，允许丢弃前缀。请求终点超过 4 MiB 时复用同一条完整响应流，限制到客户端所需的末尾。若起点已超过 4 MiB，立即报错，避免拖动时从头下载数 GiB 数据。
+- 失败响应仅从 `application/xml` 提取最长 64 个字符的字母数字、下划线或连字符组成的 `<Code>`。其余响应只报告 HTTP 状态。连接或跳转失败时省略含签名参数的完整 URL。
+
+### 5.2 `DownloadReader`
+
+1. `OpenReader` 创建惰性流，首次读取时取链。默认每段 4 MiB。`serve` 和 `tui` 可用 `--segment-mib` 选择 1 至 32 MiB，对应 `Options.DownloadSegmentSize`。
+2. 已知大小时，分段终点取本段上界、文件末尾和 `SetReadLimit` 给出的排他上界三者中的最小值。播放器探测 `bytes=0-1` 时只向支持 Range 的 CDN 请求两个字节。设置 `-1` 可恢复完整读取范围，不影响 `SeekEnd` 的文件大小。
+3. 当前段读到一半且仍有后续数据时，可提前发起下一段的 Range 请求。每个读取器至多预开一段，直接接管 HTTP 响应流，按序输出。无需分配整段缓冲区，也不写整文件临时缓存。可用 `--no-prefetch` 或 `Options.DisablePrefetch` 关闭。
+4. 在本段预期终点之前遇到 EOF 或读取错误时，关闭响应，从第一个缺失字节重新请求到原分段末尾。已交付字节不会重复发送。连续短读耗尽尝试次数后返回 `io.ErrUnexpectedEOF`。请求被取消时返回上下文错误。
+5. `Seek` 关闭当前流并取消待用请求。下一次读取从新偏移开始。负位置、未知文件大小下的 `SeekEnd` 或非法定位方式会报错。`Close` 可重复调用，并能取消正在等待的读取。关闭后读取返回 `os.ErrClosed`。
+
+TUI 直接下载文件也使用该读取器。文件先写入目标目录的 `.quarkdav-*.part` 临时文件，按写入字节数计进度。完成时核对总长度和列表提供的摘要，优先 MD5，其次 SHA1。校验通过后才发布目标文件，不覆盖同名文件。失败或取消会清理本次新建的临时文件。当前仅在单次传输中恢复短读，不保存跨进程续传记录。
+
+### 5.3 与桌面客户端的差异
+
+历史记录中的官方客户端会同时下载多个分片并写入 `.qkdownloading` 文件。网关仅为当前读取区间预开下一段。普通网盘文件取链不包含 `parse_mode`、`speedup_session` 或隐私空间令牌。
+
+### 5.4 下载交付方式
+
+- **中转模式 `relay`** 是默认值，也是回环监听和 TUI 唯一支持的模式。网关处理夸克 Cookie、签名、Range 和重试。Infuse、PotPlayer 等客户端只连接 WebDAV，无需掌握夸克 Cookie。
+- **显式重定向模式 `redirect` / `302`** 仅供手动监听具体私有 IP 并启用认证的 `serve` 使用。非空普通文件的 GET 和 HEAD 会触发取链，通过 `Location` 交给客户端，同时设置 `Cache-Control: no-store` 和 `Referrer-Policy: no-referrer`。空文件、目录和内部 COPY 沿用常规 WebDAV 路径。签名链接是敏感信息，不能放进普通日志。
+- **历史账号对照**显示，`dl-pc-zb.drive.quark.cn` 在缺少 Cookie 时曾返回 412，`dl-pc-zb.pds.quark.cn` 曾返回 403 和 `RequestDeniedByCallback`。有效 Cookie 加 Range 的样本返回 206。仅提供签名链接无法保证播放器可以直连 CDN。
+
+## 6. 上传
+
+### 6.1 本地准备
+
+1. WebDAV PUT 和 COPY 目标写入权限为 `0600` 的本地临时文件。`UploadHasher` 只对成功写入的字节同步计算 MD5 和 SHA1。顺序写入时，`UploadStagedFile` 复用这两个摘要，省去对暂存文件的额外完整读取。
+2. `Close` 先检查本地写入错误。PUT 请求体还必须无错误地读到 EOF，且已知的 `Content-Length` 必须与接收字节数一致。随后同步并关闭临时文件。任一步失败都跳过远端提交，并清理临时文件。
+3. 写入中移动文件指针会使增量摘要失效。此时与 TUI 直接上传本地文件相同，从头顺序读取文件，用 256 KiB 缓冲区同时计算两个摘要。每轮读取前检查任务是否取消。摘要覆盖的字节数必须与文件大小相符。
+4. TUI 上传直接访问网盘 API，开始前刷新目标目录并检查同名冲突。它与面向播放器的只读 WebDAV 服务分开运行。
+
+### 6.2 预上传
+
+```http
+POST /1/clouddrive/file/upload/pre
+
+{
+  "ccp_hash_update": true,
+  "dir_name": "",
+  "file_name": "<name>",
+  "format_type": "<mime>",
+  "l_created_at": 1234567890000,
+  "l_updated_at": 1234567890000,
+  "pdir_fid": "<parent-fid>",
+  "size": 123
+}
+```
+
+`format_type` 优先由扩展名经 `mime.TypeByExtension` 得到，再解析为无参数的媒体类型；未知扩展名用 `application/octet-stream`。`l_created_at`/`l_updated_at` 使用文件修改时间（毫秒）；无效时用当前时间。
+
+响应 `data` 字段：
+
+```text
+task_id, fid, upload_id, obj_key, upload_url, bucket, auth_info, callback, format_type, finish
+metadata.part_size
+```
+
+- `auth_info` 可能是对象或字符串，项目以 `json.RawMessage` 原样回传。
+- `callback` 也保留为原始 JSON 字节，提交 OSS 时按原样 Base64。
+- 分片大小优先使用 `metadata.part_size`，非正值或缺失时用 10 MiB。必要时增大分片以满足最多 10,000 片的限制，单片上限 5 GiB。超出可表示容量时返回 `ErrTooLarge`。
+- 如果 `data.finish == true`，直接视为完成并返回 `fid`。
+- 若秒传未命中且缺少 `upload_id`、`obj_key`、`upload_url` 或 `bucket`，返回不支持的上传响应布局错误。
+
+### 6.3 秒传检查
+
+```http
+POST /1/clouddrive/file/update/hash
+
+{"task_id":"<id>","md5":"<lower-hex>","sha1":"<lower-hex>"}
+```
+
+`data.finish == true` 则秒传完成，返回 `data.fid`（缺失则用 pre 的 `fid`），不再调用 OSS 或 `upload/finish`。否则继续分片上传。
+
+### 6.4 OSS 授权规范化
+
+对每个 OSS 请求，客户端构造 `auth_meta` 并调用：
+
+```http
+POST /1/clouddrive/file/upload/auth
+
+{"task_id":"<id>","auth_info":<原样>,"auth_meta":"<canonical string>"}
+```
+
+响应 `data.auth_key`（必填）与可选 `data.upload_url`（覆盖 pre 的 URL）。`auth_key` 每次请求重新申请，不记录、不打印。签名日期使用当前 UTC 时间，格式：
+
+```text
+Mon, 02 Jan 2006 15:04:05 GMT
+```
+
+OSS 用户代理常量：
+
+```text
+aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
+```
+
+#### 分片 PUT 的 `auth_meta`
+
+```text
+PUT\n
+\n
+<Content-Type>\n
+<date>\n
+x-oss-date:<date>\n
+x-oss-user-agent:<oss-ua>\n
+/<bucket>/<obj_key>?partNumber=<n>&uploadId=<id>
+```
+
+合并为单行：
+
+```text
+PUT\n\n<Content-Type>\n<date>\nx-oss-date:<date>\nx-oss-user-agent:<oss-ua>\n/<bucket>/<obj_key>?partNumber=<n>&uploadId=<id>
+```
+
+#### 完成分片的 `auth_meta`
+
+按 `x-oss-*` 头名称字典序排序。有 callback 时：
+
+```text
+POST\n<Content-MD5>\napplication/xml\n<date>\nx-oss-callback:<base64(callback-json)>\nx-oss-date:<date>\nx-oss-user-agent:<oss-ua>\n/<bucket>/<obj_key>?uploadId=<id>
+```
+
+没有 callback（pre 返回 `null`、空、`{}` 或 `""`）时省略 `x-oss-callback:` 行：
+
+```text
+POST\n<Content-MD5>\napplication/xml\n<date>\nx-oss-date:<date>\nx-oss-user-agent:<oss-ua>\n/<bucket>/<obj_key>?uploadId=<id>
+```
+
+`Content-MD5` 是完整提交 XML 的 MD5 的 Base64，不是某个分片。
+
+`auth_info`、`auth_meta` 与随后实际发送的 OSS 请求头/路径必须完全一致；测试替身会逐项重算并比较。
+
+### 6.5 OSS URL 构造
+
+- `obj_key` 作为对象键；去掉前导 `/`。规范化资源字符串使用**原始未转义 key**：`/<bucket>/<obj_key>`。
+- 正式非回环 host：如果 host 未以 `<bucket>.` 开头，则前缀 bucket，使用 virtual-hosted 风格 `https://<bucket>.<host>/<escaped key>?<query>`。
+- 回环 host 或 IP（测试/本地 mock）：若 `upload_url` 带路径，使用 `<path>/<escaped key>`；否则 path-style `/<bucket>/<escaped key>`。
+- Query 使用排序编码：分片为 `partNumber=<n>&uploadId=<id>`，提交为 `uploadId=<id>`。
+- URL 中路径按段转义，资源 canonical 中保持原始 key。
+
+分片 PUT 请求：
+
+```text
+PUT <oss-url>
+Authorization: <auth_key>
+Content-Type: <mime>
+X-Oss-Date: <date>
+X-Oss-User-Agent: <oss-ua>
+Referer: https://pan.quark.cn/
+Origin: https://pan.quark.cn
+（不携带 Cookie）
+```
+
+- 每个文件最多 3 个并行上传任务。文件小于 1 MiB 时只用 1 个。每次尝试都用 `io.NewSectionReader` 从同一文件描述符读取独立区间，显式设置 `Content-Length`，无需将整个分片载入内存。
+- 2xx 且未检测到 OSS 错误码才视为成功。优先取响应 `ETag`，缺失时重读该片并用带双引号的 MD5 十六进制值替代。零字节文件提交一个空分片。
+- 网络错误和 HTTP 403、429、5xx 最多尝试 3 次。每次重新签名并从同一片的起点读取，重试等待约为 300 ms、600 ms。429 如果要求更长的 `Retry-After` 则按它等待，超过 30 秒直接返回错误。任一分片最终失败会取消其余任务，等待全部任务退出后再返回。
+- `UploadLocalFileWithProgress` 在非空分片成功后按该片长度报告增量。回调可能并发执行，重试的重复流量不计入进度。零字节和秒传文件不触发分片回调。进度达到文件大小后仍需提交和收尾，调用成功返回才代表上传完成。
+
+### 6.6 CompleteMultipartUpload
+
+所有分片成功后，先复核源文件大小与修改时间。若有变化，终止提交。各分片的 ETag 按片号存入固定位置，即使乱序完成也能生成升序 XML。
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<CompleteMultipartUpload>
+  <Part><PartNumber>1</PartNumber><ETag>"..."</ETag></Part>
+  ...
+</CompleteMultipartUpload>
+```
+
+请求：
+
+```text
+POST <oss-url>?uploadId=<id>
+Authorization: <auth_key>
+Content-MD5: <base64(md5(full XML bytes))>
+Content-Type: application/xml
+X-Oss-Date: <date>
+X-Oss-User-Agent: <oss-ua>
+X-Oss-Callback: <base64(raw callback JSON)>   # 仅当 pre 给了非空 callback
+Referer: https://pan.quark.cn/
+Origin: https://pan.quark.cn
+```
+
+- 2xx 且响应中没有可解析的 XML `<Code>` 视为成功。启用 callback 时响应也可能是 JSON。
+- 403、429、5xx、连接错误或 2xx 中带有 OSS 错误码时最多尝试 3 次，每次重新申请签名，XML 与 `Content-MD5` 保持不变。错误信息提供状态码和 OSS 错误码。
+
+### 6.7 收尾
+
+```http
+POST /1/clouddrive/file/upload/finish
+
+{"obj_key":"<key>","task_id":"<id>"}
+```
+
+优先使用 `data.fid`，缺失时回退到预上传的 `fid`。清空目录缓存后，若仍无 FID，按父 FID 和文件名查找。
+
+## 7. WebDAV 映射
+
+使用 `golang.org/x/net/webdav` v0.43.0 的 `Handler`，`FileSystem` 适配器把路径解析为 FID。锁使用 `webdav.NewMemLS()`。
+
+| WebDAV 操作 | 实现 | 成功状态（库行为） | 失败/备注 |
+| --- | --- | --- | --- |
+| `OPTIONS` | 库自动响应 | 200 | `DAV: 1, 2` |
+| `PROPFIND` | `Stat` + `Readdir`，浅层查询复用本次请求快照 | 207 Multi-Status | 缺失 404。文件 ETag 优先 MD5，其次 SHA1，最后使用修改时间和大小 |
+| `GET` / `HEAD`（中转） | `ServeContent` 处理条件和 Range，`DownloadReader` 按需取链 | 200/206/304 | 前置条件不满足 412，无效或越界 Range 416。上游错误见 §7.2 |
+| `MKCOL` | `CreateFolder` | 201 | 已存在 405；父不存在 409；只读 403 |
+| `PUT` | 临时文件 → 完整校验 → 上传 | 201（新建和覆盖都由库返回 201） | 上游失败 502（把库的 405 改写）；不完整 body 不发布；父不存在 409；只读 403 |
+| `DELETE` | `Stat` 后 `RemoveAll` | 204 | 缺失 404；根路径 405（权限错误）；只读 403 |
+| `MOVE` | `Overwrite` 为 `T` 时先 `RemoveAll(dst)` 再 `Rename` | 新建目标 201；覆盖 204 | `Overwrite: F` 且目标存在 412；源缺失 403/404 按库映射；只读 403 |
+| `COPY` | 库递归 `OpenFile`/`io.Copy`/`Close` | 201/204 | 目标根或目标写入权限失败由库映射；只读 403 |
+| `LOCK`/`UNLOCK` | `NewMemLS` | 200/201，UNLOCK 204 | 对不存在资源加锁会让库创建一个空文件；锁仅进程内 |
+| `PROPPATCH` | 未实现自定义属性 | 库的 403/不支持响应 | 只读模式统一 403 |
+
+### 7.1 上传恢复流程
+
+`uploadHandle` 持有请求上下文。HTTP 中间件追踪 PUT 请求体的读取字节数、EOF 与错误。`Close` 在暂存校验成功后取得写锁，再更新远端目录。
+
+1. 确认请求完整；否则删除临时文件并返回错误，不调用任何夸克上传接口。
+2. 使目录缓存失效并重新列出父目录。
+3. 目标不存在时调用 `UploadStagedFile`。若调用失败，尝试按名称清理可能已创建的新条目。
+4. 目标存在且是文件：旧条目改名为 `.quarkdav-bak-<随机hex>`；上传新内容。
+   - 上传失败：删除可能已出现的新目标，把旧 FID 改回原名；恢复失败时返回错误并附备份名。
+   - 上传返回的 FID 恰好是旧 FID（服务端对相同内容去重）：把旧条目改回原名，不删除。
+   - 上传成功：删除旧备份；删除失败返回错误并提示备份名。
+5. 目标存在且是目录：返回错误，避免用文件覆盖目录。
+
+删除/移动/复制等写操作由 `writeMu` 串行化。`Rename` 对“跨父目录且改名”使用 `Rename(oldBase→tmp) → Move → Rename(tmp→newBase)`，并在后两步失败时尝试回滚；拒绝把目录移动到自身子树。
+
+### 7.2 媒体库扫描、播放和状态码
+
+**媒体库扫描。** `Depth: 0` 或 `Depth: 1` 的 PROPFIND 会建立请求内路径快照，复用 `Readdir` 的子项元数据，避免为每个子项再拷贝、遍历整个目录。递归列举时不缓存整棵目录树。`fileInfo.ContentType` 统一提供 DAV 属性和 HTTP 响应中的 MIME 类型，优先匹配常见媒体扩展名，再查询系统类型表、网盘返回的合法音视频类型，最后使用 `application/octet-stream`。例如 MKV 为 `video/x-matroska`、TS 为 `video/mp2t`、SRT 为 `application/x-subrip`，均无需读取文件头判断类型。
+
+**中转请求。** `withDownloadResponse` 为 GET、HEAD 建立请求状态。只读元数据就能处理 HEAD、PROPFIND、304、412 和 416，无需调用 `/file/download` 或 CDN。HEAD 返回长度、ETag、MIME 和 `Accept-Ranges: bytes` 等元数据，无法仅凭 HEAD 判断账号是否有下载权限。内部 COPY 读取非空源文件时仍预先调用 `PrepareDownload`。
+
+**拖动和探测。** `ServeContent` 先处理条件头和区间合法性。在确定返回 206 后，单段请求根据归一化的 `Content-Range` 限制读取区间。多段请求按照 `multipart/byteranges` 返回顺序依次设置上界，跳过越界起点。支持后缀区间和开放终点。若 `If-Range` 已过期，按完整 200 响应传输，不沿用旧区间上界。
+
+**提交响应。** `deferredResponseWriter` 暂存状态码和最多 4 KiB 的分段 MIME 前导内容，等首个媒体字节时提交。`remoteFile.Read` 记录非 EOF 错误。未提交时清除旧的长度和区间等响应头，按下表返回错误。
+
+| 错误 | HTTP 状态 |
+| --- | --- |
+| 下载被策略拒绝、夸克登录失效或权限不足 | 403 |
+| 文件不存在 | 404 |
+| `ErrRateLimited` | 429 |
+| 其他上游失败或无效响应 | 502 |
+
+响应提交后若最终恢复失败，只能中止传输并记录失败。访问日志保留实际发送的状态码、字节数、方法、路径和耗时。正常取消不输出额外错误日志。日志不记录请求参数、Cookie、Authorization、签名 URL 或请求体。
+
+**PUT 错误。** `x/net/webdav` 在 `io.Copy`、`Stat` 或 `Close` 失败时返回 405。外层 `statusWriter` 将它改写为 502。
+
+## 8. 安全清单
+
+- API Base、登录 Base、Pan Base 可被 `Options` 覆盖，仅用于测试或完全可信的私有网关；生产默认全部夸克 HTTPS 主机。
+- CAS/账号请求的 Cookie 传输只配合手动校验的重定向逻辑；默认 Go 自动重定向被禁用。
+- `validateDataURL` 禁止 userinfo、空 host、非 HTTPS；`AllowInsecure` 仅测试用。
+- CDN 重定向每跳校验并重新决定 Cookie；OSS 客户端没有 Cookie 注入器。
+- 二维码 token、service ticket、Cookie、`auth_key` 均不写入日志、不放进错误信息。
+- 会话文件写入 0600 且原子；不提供把 Cookie 打印到 stdout 的选项。
+- `serve` 和 TUI 默认仅监听 `127.0.0.1:8080`。回环地址禁用 302，允许同时留空用户名和密码。手动启用局域网时必须绑定具体私有 IP 并同时提供用户名和密码。拒绝通配地址、公网 IP 和 `localhost` 以外的域名。
+- 请求入口按实际 TCP 对端校验来源，拒绝回环和私网之外的地址。代理头无法改变此判断。不要把本地监听端口转发到公网。HTTP Basic Auth 不加密凭据，请只在可信网络使用。
+- TUI 仅启动只读中转服务。HTTP 层仅允许 GET、HEAD、OPTIONS 和 PROPFIND，文件系统层也会拒绝写请求。
+
+## 9. 测试替身与验证边界
+
+`internal/testquark` 是仅用于测试的内存 HTTP 服务：
+
+- 模拟 CAS token/poll 序列（可配置过期/取消/已扫码）、302 多跳 Cookie、flush 与列表下发 `__puus`、账号资料。
+- 内存文件树：分页（可强制小页以测分页）、HTML 实体名、重复名、同步/异步移动删除任务、直接/异步/嵌套下载链接、CDN Range/重定向/忽略 Range/链接过期。
+- 下载策略：可设置大文件门槛（要求 UA 含 `quark-cloud-drive/` 且请求体 `support_error_code` 含 `"41060"`，否则返回 HTTP 400 / `code=23018`）、要求 CDN 必须带 Cookie（否则 412）、记录是否收到官方完整 `Cache-Control`、注入 CDN 失败状态或 `/file/download` 业务错误（用于验证 WebDAV 的 403/502 响应）。
+- 上传：`pre`（对象或字符串 `auth_info`、可空 callback、可配置 `part_size`）、hash 秒传、OSS 分片 PUT、Complete XML、finish；记录 `auth_meta`，对每个 OSS 请求校验 canonical、日期、UA、MD5、callback 与 ETag。
+- 可注入分片 500 失败、finish 失败等。
+
+当前回归测试还覆盖以下场景。
+
+- `internal/dav/media_test.go` 模拟 6 GiB 媒体文件，逐字节核对文件头、超过 4 GiB 的偏移、尾部和多段 Range。另有测试要求扫描目录和条件响应产生零次取链与 CDN 请求。
+- `pkg/quark/download_reader_test.go` 模拟 12 GiB 文件的两字节探测，覆盖后台请求取消、短读恢复、重试上限、签名合并及错误脱敏。
+- `pkg/quark/upload_flow_test.go` 和 `internal/dav/upload_test.go` 覆盖流式分片重试与进度、失败取消、暂存大小不符等行为。
+
+**历史实机记录**包含对一个 6,025,958,076 字节 MP4 的取链和首尾 Range 检查，以及对一个 636,976 字节 MKV 的完整 GET。上述结果仅描述旧版本的观察。当前测试中的多 GiB 文件只按请求生成少量字节，无法据此推断真实网络吞吐量、账号限速或特定播放器的实机兼容性。
+
+## 10. 维护指引
+
+若夸克接口变更，优先排查：
+
+1. 列表 JSON 的 `data.list`、`metadata._total/_count` 与字段名；
+2. 登录 CAS 状态码、账号换票重定向的 `Set-Cookie`、`flush`/列表响应头；
+3. 上传 `pre` 的返回字段（尤其是否仍返回旧式 OSS 字段）、`upload/auth` 的 canonical 规则、callback 是否是原始 JSON；
+4. 下载：官方桌面 UA 后缀（`quark-cloud-drive/2.5.40 Channel/pckk_other_ch`）、`support_error_code: ["41060"]`、23018/38001/41060/25004 错误码与官方 tips、`checkDownloadUrlExpired()` 的 `auth_key`/`Expires` 规则与 1800 秒提前量、CDN 是否仍要求 Cookie 和 no-store `Cache-Control`、`retryThrow(fn,2,400)` 重试节奏、非 2xx 的 XML `<Code>`/状态处理；
+5. WebDAV 状态码映射与 `x/net/webdav` 版本行为（特别是 `ServeContent` 先写头后吞读错误、`Handler` 对 `OpenFile` 错误写通用 404 文本的行为，必须由 §7.2 的延迟提交层覆盖）。
+
+本地回归使用 `go vet ./...` 和 `go test ./... -count=1`。支持竞态检测的环境可再运行 `go test -race ./... -count=1`。有已授权测试账号与播放器时，可额外检查目录扫描、HEAD、短区间、片尾定位、连续拖动和断开连接。记录文件大小、请求区间、响应码和耗时即可，避免记录账号凭据及签名链接。
