@@ -16,6 +16,10 @@ Windows 7.7.5.1119 的二维码登录已从 `quark.dll` 还原为进程内实现
 
 在 Windows 直接运行 [dist/quarkdav.exe](dist/quarkdav.exe)，也可在 PowerShell 执行 `.\dist\quarkdav.exe tui`。在 Apple Silicon Mac 可运行本次从源码构建的 [dist/quarkdav-darwin-arm64](dist/quarkdav-darwin-arm64)：`./dist/quarkdav-darwin-arm64 tui`。建议使用 Windows Terminal 或 macOS 终端，至少 80 列、24 行。源码用户可以运行 `go run ./cmd/quarkdav tui`。
 
+**鼠标操作**　在支持鼠标事件的终端里，单击顶部页签切换页面，点击按钮或整行设置执行操作。网盘和本机列表都支持单击选中、双击打开、滚轮滚动，点击右侧滚动条可以快速跳转。点击网盘路径中的上级目录可直接返回。双击媒体文件会尝试播放，双击其他文件会打开下载位置选择器。
+
+上传时，选好本机文件后还要点击「上传」确认。下载时，进入目标目录后点击右下角「保存到此处」。终端未转发鼠标事件时，可以使用下面的快捷键。
+
 若在受限工作区/沙箱里运行 `dist\quarkdav.exe` 时提示“官方客户端登录桥启动失败”且错误含 `restricted directory`，这是运行环境不允许该位置的新 exe 启动官方客户端；把同一个 exe 复制到本机临时目录后运行副本即可：
 
 ```powershell

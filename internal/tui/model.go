@@ -50,9 +50,12 @@ type model struct {
 	page                page
 	notice              string
 	failed, confirmQuit bool
+	lastClick           rowClick
 
 	field       field
 	input       textinput.Model
+	inputOffset int
+	editID      int
 	auth        *login
 	client      *quark.Client
 	name        string
@@ -91,11 +94,15 @@ func Run(session string, opts quark.Options) error {
 			m.client.Close()
 		}
 	}()
-	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
+	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	return err
 }
 
 type tick time.Time
+type pasted struct {
+	editID int
+	msg    tea.Msg
+}
 type notice struct {
 	text   string
 	failed bool
@@ -227,13 +234,25 @@ func reason(err error) string {
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	defer m.ensureVisible()
+	if reply, ok := msg.(pasted); ok {
+		if m.field == noField || reply.editID != m.editID {
+			return m, nil
+		}
+		msg = reply.msg
+	}
+	// Only a second press on the same list item can open it. Resizes,
+	// keyboard actions and replacements of the list break that sequence.
+	switch msg.(type) {
+	case tea.MouseMsg, tick, detectedPlayers:
+	default:
+		m.lastClick = rowClick{}
+	}
 	switch v := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = v.Width, v.Height
-		if m.field != noField {
-			m.input.Width = m.span() - 6
-			m.input.SetCursor(m.input.Position())
-		}
+	case tea.MouseMsg:
+		return m, m.mouse(v)
 	case tick:
 		if m.persistence != nil && m.persistence.failed.Swap(false) {
 			m.say("会话刷新后保存失败，请检查配置目录权限", true)
@@ -277,6 +296,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *model) key(k tea.KeyMsg) tea.Cmd {
 	key := k.String()
+	if m.field != noField && key != "esc" && key != "enter" && key != "ctrl+c" && key != "ctrl+v" {
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(k)
+		return cmd
+	}
+	return m.activate(key)
+}
+
+// Buttons and shortcuts share command handling and modal guards.
+func (m *model) activate(key string) tea.Cmd {
 	if key == "ctrl+c" {
 		return tea.Quit
 	}
@@ -296,10 +325,10 @@ func (m *model) key(k tea.KeyMsg) tea.Cmd {
 			value, which := m.input.Value(), m.field
 			m.endEdit()
 			return m.submit(which, value)
-		default:
-			var cmd tea.Cmd
-			m.input, cmd = m.input.Update(k)
-			return cmd
+		case "ctrl+v":
+			// A delayed clipboard read must never populate a different field.
+			id := m.editID
+			return func() tea.Msg { return pasted{id, textinput.Paste()} }
 		}
 		return nil
 	}
@@ -326,10 +355,17 @@ func (m *model) key(k tea.KeyMsg) tea.Cmd {
 	switch key {
 	case "1", "2", "3", "4":
 		return m.goTo(page(key[0] - '1'))
-	case "tab":
+	case "tab", "shift+tab":
+		if m.client == nil {
+			if m.page == account {
+				return m.goTo(players)
+			}
+			return m.goTo(account)
+		}
+		if key == "shift+tab" {
+			return m.goTo((m.page + 3) % 4)
+		}
 		return m.goTo((m.page + 1) % 4)
-	case "shift+tab":
-		return m.goTo((m.page + 3) % 4)
 	case "x":
 		if m.job != nil {
 			m.job.cancel()
@@ -369,9 +405,9 @@ func (m *model) goTo(p page) tea.Cmd {
 func (m *model) edit(f field, value string) tea.Cmd {
 	m.say("", false)
 	m.field = f
+	m.editID++
+	m.inputOffset = 0
 	in := textinput.New()
-	in.Prompt = "› "
-	in.Width = m.span() - 6
 	in.Cursor.SetMode(cursor.CursorStatic)
 	if f == cookie || f == password {
 		in.EchoMode = textinput.EchoPassword

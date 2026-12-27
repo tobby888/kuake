@@ -21,12 +21,12 @@ import (
 )
 
 type picker struct {
-	upload  bool
-	item    quark.FileItem
-	dir     string
-	entries []os.DirEntry
-	cursor  int
-	loading bool
+	upload      bool
+	item        quark.FileItem
+	dir         string
+	entries     []os.DirEntry
+	cursor, top int
+	loading     bool
 }
 type localMsg struct {
 	picker  *picker
@@ -114,7 +114,7 @@ func (m *model) handleLocal(v localMsg) {
 		return
 	}
 	prev := filepath.Base(p.dir)
-	p.dir, p.entries, p.cursor = v.dir, v.entries, 0
+	p.dir, p.entries, p.cursor, p.top = v.dir, v.entries, 0, 0
 	for i, e := range p.entries {
 		if e.Name() == prev {
 			p.cursor = i

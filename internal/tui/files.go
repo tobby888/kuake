@@ -13,12 +13,12 @@ import (
 type folder struct{ fid, name string }
 
 type browser struct {
-	trail      []folder
-	all, items []quark.FileItem
-	cursor     int
-	query      string
-	loaded     bool
-	loading    *listing
+	trail       []folder
+	all, items  []quark.FileItem
+	cursor, top int
+	query       string
+	loaded      bool
+	loading     *listing
 }
 
 func folderID(trail []folder) string {
@@ -37,7 +37,7 @@ func (b *browser) dir() string {
 }
 
 func (b *browser) filter(q string) {
-	b.cursor, b.query = 0, q
+	b.cursor, b.top, b.query = 0, 0, q
 	b.items = b.all
 	if q != "" {
 		b.items = nil
@@ -80,6 +80,9 @@ func (m *model) createFolder(name string) tea.Cmd {
 // Replace the visible directory only after a successful response.
 func (m *model) list(trail []folder, refresh bool, create string) tea.Cmd {
 	b := &m.browser
+	if !refresh {
+		m.say("", false)
+	}
 	if b.loading != nil {
 		b.loading.cancel()
 	}
@@ -189,6 +192,7 @@ func (m *model) fileKey(key string) tea.Cmd {
 		if len(b.trail) > 0 {
 			return m.list(b.trail[:len(b.trail)-1], false, "")
 		}
+		m.say("已在网盘根目录", false)
 	case "r":
 		m.say("", false)
 		return m.list(b.trail, true, "")
