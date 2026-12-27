@@ -10,9 +10,8 @@ import (
 	"sync"
 )
 
-// DownloadReader streams a remote file one range at a time. While a player
-// consumes the second half of a segment, we can overlap the next request's
-// signing, connection setup and first bytes with the current transfer.
+// DownloadReader streams CDN ranges in order, overlapping later requests
+// with the current transfer.
 type DownloadReader struct {
 	c       *Client
 	ctx     context.Context
@@ -23,13 +22,21 @@ type DownloadReader struct {
 
 	// ServeContent may still be reading a multipart response when the
 	// client disconnects and the handler calls Close.
-	mu       sync.Mutex
-	off      int64
-	limit    int64
-	closed   bool
-	part     *downloadSegment
-	next     <-chan *downloadSegment
-	stopNext context.CancelFunc
+	mu     sync.Mutex
+	off    int64
+	origin int64
+	limit  int64
+	closed bool
+	video  bool
+	part   *downloadSegment
+	next   []pendingRange
+	free   chan []byte // reusable video buffers, scoped to this stream
+}
+
+type pendingRange struct {
+	ready  <-chan *downloadSegment
+	cancel context.CancelFunc
+	end    int64
 }
 
 type downloadSegment struct {
@@ -67,6 +74,15 @@ func (c *Client) OpenReader(ctx context.Context, fid string, size int64) (*Downl
 	return &DownloadReader{c: c, ctx: ctx, cancel: cancel, fid: fid, size: size, limit: size, segSize: c.downloadSegmentSize}, nil
 }
 
+// EnableVideoPrefetch enables bounded read-ahead for video playback. Call
+// before the first Read. Returns false if DisablePrefetch takes precedence.
+func (r *DownloadReader) EnableVideoPrefetch() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.video = !r.c.opts.DisablePrefetch
+	return r.video
+}
+
 // SetReadLimit bounds both reads and prefetch at an absolute exclusive
 // offset. It does not affect SeekEnd; pass -1 to restore the full stream.
 func (r *DownloadReader) SetReadLimit(endExclusive int64) {
@@ -90,16 +106,22 @@ func (r *DownloadReader) reset() {
 }
 
 func (r *DownloadReader) cancelPrefetch() {
-	if r.stopNext != nil {
-		r.stopNext()
-		r.next, r.stopNext = nil, nil
+	for _, pending := range r.next {
+		pending.cancel()
 	}
+	r.next = nil
 }
 
 func (r *DownloadReader) newSegment(start int64) *downloadSegment {
 	end := r.limit
-	if end >= 0 && end-start > r.segSize {
-		end = start + r.segSize
+	size := r.segSize
+	// After a seek, split the first 4 MiB so the second half can download
+	// in parallel. Keep the normal segment size for sustained playback.
+	if r.video && r.origin > 0 && start-r.origin < 4<<20 {
+		size = min(size, 2<<20)
+	}
+	if end >= 0 && end-start > size {
+		end = start + size
 	}
 	return &downloadSegment{start: start, end: end, limit: r.limit}
 }
@@ -109,12 +131,17 @@ func (r *DownloadReader) prefetch(start int64) {
 	next := r.newSegment(start)
 	next.cancel = cancel
 	ready := make(chan *downloadSegment)
-	r.next, r.stopNext = ready, cancel
-	// No segment-sized allocation. Let the transport buffer the beginning
-	// of the next response, then hand the live stream directly to Read.
+	r.next = append(r.next, pendingRange{ready, cancel, next.end})
+	if r.video && r.free == nil {
+		r.free = make(chan []byte, videoQueueSlots)
+	}
+	free := r.free
 	// The unbuffered send transfers sole ownership, including cancellation.
 	go func() {
 		next.body, next.err = r.c.openDownloadRange(ctx, r.fid, start, r.size, next)
+		if free != nil && next.err == nil {
+			next.body = readAhead(ctx, next.body, free)
+		}
 		select {
 		case ready <- next:
 		case <-ctx.Done():
@@ -123,14 +150,37 @@ func (r *DownloadReader) prefetch(start int64) {
 	}()
 }
 
+func (r *DownloadReader) fillPrefetch(s *downloadSegment) {
+	depth, threshold := 1, (s.end-s.start)/2
+	if r.video {
+		depth = 2
+		threshold = min(threshold, 256<<10)
+		if s.start == 0 {
+			// Players often close the initial stream after probing the header.
+			threshold = min((s.end-s.start)/2, 1<<20)
+		}
+	}
+	if r.off-s.start < threshold {
+		return
+	}
+	start := s.end
+	if len(r.next) > 0 {
+		start = r.next[len(r.next)-1].end
+	}
+	for len(r.next) < depth && start < r.limit {
+		r.prefetch(start)
+		start = r.next[len(r.next)-1].end
+	}
+}
+
 func (r *DownloadReader) currentSegment() (*downloadSegment, error) {
 	if r.part == nil {
-		if r.next == nil {
+		if len(r.next) == 0 {
 			r.part = r.newSegment(r.off)
 		} else {
 			select {
-			case r.part = <-r.next:
-				r.next, r.stopNext = nil, nil
+			case r.part = <-r.next[0].ready:
+				r.next = r.next[1:]
 			case <-r.ctx.Done():
 				return nil, r.ctx.Err()
 			}
@@ -139,10 +189,10 @@ func (r *DownloadReader) currentSegment() (*downloadSegment, error) {
 	s := r.part
 	if s.body == nil && s.err == nil {
 		s.body, s.err = r.c.openDownloadRange(r.ctx, r.fid, r.off, r.size, s)
-		if s.end == r.limit {
-			// A resumed stream may have switched to a full 200 response.
-			r.cancelPrefetch()
-		}
+	}
+	if s.end == r.limit && len(r.next) > 0 {
+		// A prefetched or resumed request may have returned a full 200.
+		r.cancelPrefetch()
 	}
 	if s.err != nil {
 		s.close()
@@ -181,8 +231,8 @@ func (r *DownloadReader) Read(p []byte) (int, error) {
 			return n, nil
 		}
 		if err == nil && n > 0 {
-			if !r.c.opts.DisablePrefetch && r.next == nil && s.end < r.limit && r.off-s.start >= (s.end-s.start)/2 {
-				r.prefetch(s.end)
+			if !r.c.opts.DisablePrefetch && s.end < r.limit {
+				r.fillPrefetch(s)
 			}
 			return n, nil
 		}
@@ -233,6 +283,7 @@ func (r *DownloadReader) Seek(offset int64, whence int) (int64, error) {
 	}
 	r.reset()
 	r.off = abs
+	r.origin = abs
 	return abs, nil
 }
 
@@ -244,5 +295,6 @@ func (r *DownloadReader) Close() error {
 	defer r.mu.Unlock()
 	r.closed = true
 	r.reset()
+	r.free = nil
 	return nil
 }

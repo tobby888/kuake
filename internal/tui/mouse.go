@@ -52,7 +52,7 @@ func (m *model) mouse(v tea.MouseMsg) tea.Cmd {
 	if v.Button != tea.MouseButtonLeft && v.Button != tea.MouseButtonWheelUp && v.Button != tea.MouseButtonWheelDown {
 		return nil
 	}
-	rows := m.layout()
+	rows, _ := m.layout()
 	if v.Y < 0 || v.Y >= len(rows) {
 		return nil
 	}

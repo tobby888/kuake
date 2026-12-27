@@ -51,6 +51,9 @@ type model struct {
 	notice              string
 	failed, confirmQuit bool
 	lastClick           rowClick
+	timer               *time.Timer
+	listBody            string
+	meterTick           bool
 
 	field       field
 	input       textinput.Model
@@ -65,6 +68,8 @@ type model struct {
 	picker                 *picker
 	localDir               string
 	job                    *transfer
+	buffer                 *videoBuffer
+	playAfterStart         string
 	settings               settings
 	server                 *server
 	player                 int
@@ -108,17 +113,37 @@ type notice struct {
 	failed bool
 }
 
-func nextTick() tea.Cmd {
-	return tea.Tick(500*time.Millisecond, func(t time.Time) tea.Msg { return tick(t) })
+const progressInterval = 50 * time.Millisecond
+
+func (m *model) startMeter(s *meter) {
+	s.updateSpeed(time.Now())
+	// Wake the pending idle tick without starting a second refresh loop.
+	if m.timer != nil {
+		m.timer.Reset(progressInterval)
+	}
+}
+
+func (m *model) nextTick() tea.Cmd {
+	interval := 500 * time.Millisecond
+	if m.job != nil || m.buffer != nil {
+		interval = progressInterval
+	}
+	if m.timer == nil {
+		m.timer = time.NewTimer(interval)
+	} else {
+		m.timer.Reset(interval)
+	}
+	ch := m.timer.C
+	return func() tea.Msg { return tick(<-ch) }
 }
 
 func (m *model) Init() tea.Cmd {
 	if os.Getenv("QUARK_COOKIE") == "" {
 		if _, err := os.Stat(m.session); errors.Is(err, os.ErrNotExist) {
-			return tea.Batch(nextTick(), m.scanPlayers())
+			return tea.Batch(m.nextTick(), m.scanPlayers())
 		}
 	}
-	return tea.Batch(nextTick(), m.scanPlayers(), m.beginLogin(savedSession, ""))
+	return tea.Batch(m.nextTick(), m.scanPlayers(), m.beginLogin(savedSession, ""))
 }
 
 func (m *model) say(text string, failed bool) {
@@ -234,7 +259,12 @@ func reason(err error) string {
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	_, m.meterTick = msg.(tick)
+	if !m.meterTick {
+		m.listBody = ""
+	}
 	defer m.ensureVisible()
+	defer m.cancelStaleBuffer()
 	if reply, ok := msg.(pasted); ok {
 		if m.field == noField || reply.editID != m.editID {
 			return m, nil
@@ -260,10 +290,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.job != nil {
 			m.job.updateSpeed(time.Time(v))
 		}
+		if m.buffer != nil {
+			m.buffer.updateSpeed(time.Time(v))
+		}
 		if m.server != nil {
 			m.server.updateSpeed(time.Time(v))
 		}
-		return m, nextTick()
+		return m, m.nextTick()
 	case authMsg:
 		return m, m.handleLogin(v)
 	case detectedPlayers:
@@ -274,6 +307,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.handleLocal(v)
 	case doneMsg:
 		return m, m.finishTransfer(v)
+	case bufferReady:
+		return m, m.finishBuffer(v)
 	case serverStopped:
 		if v.server == m.server {
 			m.server.Close()
@@ -307,6 +342,7 @@ func (m *model) key(k tea.KeyMsg) tea.Cmd {
 // Buttons and shortcuts share command handling and modal guards.
 func (m *model) activate(key string) tea.Cmd {
 	if key == "ctrl+c" {
+		m.cancelBuffer()
 		return tea.Quit
 	}
 	if m.confirmQuit {
@@ -366,8 +402,18 @@ func (m *model) activate(key string) tea.Cmd {
 			return m.goTo((m.page + 3) % 4)
 		}
 		return m.goTo((m.page + 1) % 4)
+	case "b":
+		if m.showVideoCache() {
+			m.cancelBuffer()
+			m.server.fs.ClearVideoCache()
+			m.say("已清除视频缓存", false)
+		}
+		return nil
 	case "x":
-		if m.job != nil {
+		if m.buffer != nil {
+			m.cancelBuffer()
+			m.say("已取消预缓存", false)
+		} else if m.job != nil {
 			m.job.cancel()
 			m.say("正在取消传输…", false)
 		}
@@ -389,7 +435,9 @@ func (m *model) activate(key string) tea.Cmd {
 }
 
 func (m *model) goTo(p page) tea.Cmd {
+	m.listBody = ""
 	m.say("", false)
+	m.playAfterStart = ""
 	if m.client == nil && (p == files || p == service) {
 		m.page = account
 		m.say("请先扫码登录或导入 Cookie", true)

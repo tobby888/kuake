@@ -19,6 +19,7 @@ const (
 	rootFID       = "0"
 	listPageSize  = 100
 	maxListPages  = 10000
+	seekCacheTTL  = 30 * time.Second
 	taskPollEvery = 500 * time.Millisecond
 	taskMaxPolls  = 600 // five minutes for very large folder operations
 )
@@ -59,39 +60,144 @@ func ValidateName(name string) error {
 // reports the end. Results are cached briefly to keep WebDAV PROPFIND cheap;
 // every write performed by this package invalidates the cache.
 func (c *Client) ListDir(ctx context.Context, dirFID string) ([]FileItem, error) {
+	dir, err := c.loadDir(ctx, dirFID)
+	if err != nil {
+		return nil, err
+	}
+	return append([]FileItem(nil), dir.items...), nil
+}
+
+type dirSnapshot struct {
+	items  []FileItem
+	byName map[string]int
+}
+
+// CachedDownloadItem reuses the path of a signed download across short seeks.
+// Check the existing directory indexes so a refresh or InvalidateCache takes
+// effect immediately. Never extend the lifetime of the listings themselves.
+func (c *Client) CachedDownloadItem(segments []string) (FileItem, bool) {
+	if len(segments) == 0 || c.opts.CacheTTL != defaultCacheTTL {
+		return FileItem{}, false
+	}
+	now := time.Now()
+	parent := rootFID
+	var item FileItem
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	for i, name := range segments {
+		entry := c.dirCache[parent]
+		if entry == nil || entry.done != nil || now.Sub(entry.loaded) >= seekCacheTTL {
+			return FileItem{}, false
+		}
+		index, ok := entry.dir.byName[name]
+		if !ok {
+			return FileItem{}, false
+		}
+		item = entry.dir.items[index]
+		if item.IsDir() != (i < len(segments)-1) {
+			return FileItem{}, false
+		}
+		parent = item.FID
+	}
+	c.dlMu.Lock()
+	link, ok := c.dlCache[item.FID]
+	c.dlMu.Unlock()
+	return item, ok && !downloadURLExpiring(link.URL, now)
+}
+
+// Share a listing across concurrent HEAD, Range and PROPFIND requests. Only
+// ListDir copies the snapshot, since its callers may reorder the returned slice.
+func (c *Client) loadDir(ctx context.Context, dirFID string) (*dirSnapshot, error) {
 	dirFID = strings.TrimSpace(dirFID)
 	if dirFID == "" {
 		dirFID = rootFID
 	}
-	now := time.Now()
-	if c.opts.CacheTTL > 0 {
-		c.cacheMu.RLock()
-		entry, ok := c.dirCache[dirFID]
-		c.cacheMu.RUnlock()
-		if ok && now.Before(entry.expires) {
-			return append([]FileItem(nil), entry.items...), nil
+	if c.opts.CacheTTL <= 0 {
+		return c.fetchDirPages(ctx, dirFID)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	}
-
-	items, err := c.fetchDirPages(ctx, dirFID)
-	if err != nil {
-		return nil, err
-	}
-	if c.opts.CacheTTL > 0 {
 		c.cacheMu.Lock()
-		c.dirCache[dirFID] = dirCacheEntry{
-			items:   append([]FileItem(nil), items...),
-			expires: time.Now().Add(c.opts.CacheTTL),
+		entry := c.dirCache[dirFID]
+		if entry != nil && entry.done == nil && time.Since(entry.loaded) < c.opts.CacheTTL {
+			c.cacheMu.Unlock()
+			return entry.dir, nil
+		}
+		if entry != nil && entry.done != nil {
+			done := entry.done
+			c.cacheMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-done:
+				if isContextError(entry.err) {
+					continue // a seek canceled the original request
+				}
+				return entry.dir, entry.err
+			}
+		}
+		entry = &dirCacheEntry{done: make(chan struct{})}
+		c.dirCache[dirFID] = entry
+		c.cacheMu.Unlock()
+
+		dir, err := c.fetchDirPages(ctx, dirFID)
+		c.cacheMu.Lock()
+		entry.dir, entry.err = dir, err
+		// InvalidateCache may have detached this entry during the fetch.
+		if entry.err == nil {
+			entry.loaded = time.Now()
+		} else if c.dirCache[dirFID] == entry {
+			delete(c.dirCache, dirFID)
+		}
+		close(entry.done)
+		entry.done = nil
+		if err == nil && c.dirCache[dirFID] == entry {
+			c.trimDirCache(entry.loaded)
 		}
 		c.cacheMu.Unlock()
+		return entry.dir, entry.err
 	}
-	return append([]FileItem(nil), items...), nil
 }
 
-func (c *Client) fetchDirPages(ctx context.Context, dirFID string) ([]FileItem, error) {
+// A library scan can visit thousands of distinct directories without ever
+// refreshing one. Bound completed listings, keeping even a large current
+// folder usable for seeks. In-flight requests must remain shareable.
+func (c *Client) trimDirCache(now time.Time) {
+	ttl := c.opts.CacheTTL
+	if ttl == defaultCacheTTL {
+		ttl = seekCacheTTL
+	}
+	for {
+		count, items := 0, 0
+		var oldest *dirCacheEntry
+		var key string
+		for fid, e := range c.dirCache {
+			if e.done != nil {
+				continue
+			}
+			if now.Sub(e.loaded) >= ttl {
+				delete(c.dirCache, fid)
+				continue
+			}
+			count++
+			items += len(e.dir.items)
+			if oldest == nil || e.loaded.Before(oldest.loaded) {
+				key, oldest = fid, e
+			}
+		}
+		if count <= 1 || count <= 64 && items <= 16384 {
+			return
+		}
+		delete(c.dirCache, key)
+	}
+}
+
+func (c *Client) fetchDirPages(ctx context.Context, dirFID string) (*dirSnapshot, error) {
 	var all []FileItem
 	seenFID := make(map[string]struct{})
-	seenName := make(map[string]struct{})
+	byName := make(map[string]int)
 	fetched := 0
 	lastSignature := ""
 	for page := 1; page <= maxListPages; page++ {
@@ -130,14 +236,14 @@ func (c *Client) fetchDirPages(ctx context.Context, dirFID string) ([]FileItem, 
 			if _, dup := seenFID[item.FID]; dup {
 				continue
 			}
-			if _, dup := seenName[name]; dup {
+			if _, dup := byName[name]; dup {
 				// A WebDAV path cannot address two entries with the same name.
 				// Quark normally renames duplicates on upload; if an account
 				// already contains one, keep the first (newest-first ordering).
 				continue
 			}
 			seenFID[item.FID] = struct{}{}
-			seenName[name] = struct{}{}
+			byName[name] = len(all)
 			all = append(all, item)
 			addedOnPage++
 		}
@@ -171,7 +277,7 @@ func (c *Client) fetchDirPages(ctx context.Context, dirFID string) ([]FileItem, 
 			return nil, fmt.Errorf("list folder %s exceeded %d pages", dirFID, maxListPages)
 		}
 	}
-	return all, nil
+	return &dirSnapshot{items: all, byName: byName}, nil
 }
 
 // SplitPath normalizes a slash-separated remote path into non-empty segments.
@@ -225,16 +331,12 @@ func (c *Client) StatPath(ctx context.Context, remotePath string) (FileItem, err
 
 // FindChild returns the named child of parentFID, or ErrNotFound.
 func (c *Client) FindChild(ctx context.Context, parentFID, name string) (FileItem, error) {
-	items, err := c.ListDir(ctx, parentFID)
+	dir, err := c.loadDir(ctx, parentFID)
 	if err != nil {
 		return FileItem{}, err
 	}
-	for _, item := range items {
-		clean := CleanFileName(item.FileName)
-		if clean == name {
-			item.FileName = clean
-			return item, nil
-		}
+	if i, ok := dir.byName[name]; ok {
+		return dir.items[i], nil
 	}
 	return FileItem{}, fmt.Errorf("%w: %s", ErrNotFound, path.Join("/", name))
 }

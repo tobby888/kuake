@@ -24,27 +24,66 @@ func size(n int64) string {
 }
 
 func (m *model) progress(w int) line {
+	if b := m.buffer; b != nil {
+		label := "预缓存"
+		if w >= 66 {
+			label = "启播预缓存"
+		}
+		return progressLine(w, label, b.item.FileName, b.total.Load(), &b.meter)
+	}
 	t := m.job
-	n := t.bytes.Load()
-	ratio := min(1, float64(n)/float64(max(1, t.item.Size)))
 	label := "下载"
 	if t.upload {
 		label = "上传"
-		if n == 0 {
+		if t.bytes.Load() == 0 {
 			label = "校验"
 		}
 	}
-	summary := fmt.Sprintf("%s %3.0f%%  ", label, ratio*100)
-	if w >= 54 {
-		filled := int(ratio * 12)
-		summary += aqua.Render(strings.Repeat("━", filled)) + edge.Render(strings.Repeat("─", 12-filled)) + "  "
+	return progressLine(w, label, t.item.FileName, t.item.Size, &t.meter)
+}
+
+func progressLine(w int, label, name string, total int64, t *meter) line {
+	n := t.bytes.Load()
+	ratio, percent := 0.0, " --.-%"
+	if total > 0 {
+		shown := n
+		if len(t.samples) > 0 && n < total {
+			shown = t.shown
+		}
+		ratio = min(1, float64(shown)/float64(total))
+		tenths := int(ratio * 1000)
+		percent = fmt.Sprintf("%3d.%d%%", tenths/10, tenths%10)
 	}
-	summary += size(t.speed) + "/s"
+	summary := label + " " + percent + "  "
+	stats := fmt.Sprintf("%10s/s", size(t.speed))
 	if w >= 84 {
-		summary += "   " + size(n) + " / " + size(t.item.Size)
+		target := "--"
+		if total > 0 {
+			target = size(total)
+		}
+		stats += fmt.Sprintf("  %10s / %-10s", size(n), target)
 	}
-	summary += "   " + muted.Render(clean(t.item.FileName))
-	return sides(text(summary), buttons(w, button{"x", "取消"}), w)
+	cancel := buttons(w, button{"x", "取消"})
+	room := w - cancel.width() - lipgloss.Width(summary) - len(stats)
+	if room >= 12 {
+		width := min(32, w/4, max(8, room-13))
+		summary += progressBar(width, ratio) + "  "
+		room -= width + 2
+	}
+	summary += stats
+	if room >= 8 {
+		summary += "  " + muted.Render(fileLabel(clean(name), room-3))
+	}
+	return sides(text(summary), cancel, w)
+}
+
+func progressBar(width int, ratio float64) string {
+	steps := int(ratio * float64(width*8))
+	fill := strings.Repeat("█", steps/8)
+	if part := steps % 8; part != 0 {
+		fill += string([]rune(" ▏▎▍▌▋▊▉")[part])
+	}
+	return aqua.Render(fill) + edge.Render(strings.Repeat("─", width-(steps+7)/8))
 }
 
 // Both pickers reserve three header lines, two footer lines, a path,
@@ -54,7 +93,7 @@ func (m *model) rows() int {
 	if m.height >= 20 {
 		n -= 2
 	}
-	if m.job != nil {
+	if m.buffer != nil || m.job != nil {
 		n--
 	}
 	return max(1, n)
@@ -72,21 +111,47 @@ func (m *model) listFrame(path, tools line, rows []line, actions line) []line {
 	return append(lines, actions)
 }
 
-func fileRow(i int, name, extra string, selected, dir bool, w int) line {
-	icon := "·  "
-	if dir {
-		icon = "+  "
-	} else if isMedia(name) {
-		icon = "▶  "
+// Keep episode numbers and file extensions visible in narrow columns.
+func fileLabel(name string, w int) string {
+	if w < 8 {
+		return cut(name, w)
 	}
-	label := fit(name, w-6-lipgloss.Width(extra))
+	if lipgloss.Width(name) <= w {
+		return name
+	}
+	right := tail(name, w-2*w/5)
+	return ansi.Truncate(name, w-lipgloss.Width(right), "") + right
+}
+
+func fileRow(i int, name, extra string, selected, dir bool, w int) line {
+	icon, color := "· ", muted
+	switch {
+	case dir:
+		icon, color = "▸ ", blue
+	case isVideo(name):
+		icon, color = "▶ ", aqua
+	case isMedia(name):
+		icon, color = "♪ ", blue
+	case isSubtitle(name):
+		icon = "≡ "
+	}
+	width := w - 5 - lipgloss.Width(extra)
+	label := fit(fileLabel(name, width), width)
 	if selected {
 		return indexed("row", i, focus.Render("› "+icon+label+extra+" "))
 	}
 	if dir {
 		label = blue.Render(label)
 	}
-	return indexed("row", i, "  "+muted.Render(icon)+label+muted.Render(extra)+" ")
+	return indexed("row", i, "  "+color.Render(icon)+label+muted.Render(extra)+" ")
+}
+
+func isSubtitle(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".srt", ".vtt", ".ass", ".ssa":
+		return true
+	}
+	return false
 }
 
 // The thumb shows the visible portion of the list. Clicking the track
@@ -111,8 +176,15 @@ func counter(cursor, total int) line {
 func (m *model) breadcrumbs(w int) line {
 	b := &m.browser
 	root := hot("crumb", blue.Render("我的网盘"))
-	if b.query != "" {
-		filter := hot("esc", focus.Render(" 筛选  "+cut(clean(b.query), w/3)+" × "))
+	if b.query != "" || b.videosOnly {
+		label := "筛选"
+		if b.videosOnly {
+			label = "仅视频"
+		}
+		if b.query != "" {
+			label += "  " + cut(clean(b.query), w/3)
+		}
+		filter := hot("esc", focus.Render(" "+label+" × "))
 		return sides(text(aqua.Render(tail(clean(b.dir()), w-filter.width()-1))), filter, w)
 	}
 	if len(b.trail) == 0 {
@@ -148,107 +220,173 @@ func (m *model) fileView(w, h int) []line {
 	if !b.loaded {
 		return place([]line{text(muted.Render("目录尚未加载")), {}, buttons(w, button{"r", "刷新"})}, w, h)
 	}
-	back := "上级"
-	if b.query != "" {
+	back, video, folder := "上级", "仅视频", "新建目录"
+	if b.query != "" || b.videosOnly {
 		back = "清除"
 	}
-	tools := toolbar(w, []button{{"left", back}, {"/", "筛选"}, {"r", "刷新"}}, []button{{"n", "新建目录"}, {"u", "上传"}})
+	if b.videosOnly {
+		video = "全部类型"
+	}
+	if w < 52 {
+		folder, video = "新建", "视频"
+		if b.videosOnly {
+			video = "全部"
+		}
+	}
+	nav := []button{{"left", back}, {"/", "筛选"}, {"v", video}, {"r", "刷新"}}
+	tools := toolbar(w, nav, []button{{"n", folder}, {"u", "上传"}})
 	f, selected := b.selected()
 	open := "打开"
-	if selected && !f.IsDir() && isMedia(f.FileName) {
-		open = "播放"
+	if selected && !f.IsDir() {
+		open = "下载"
+		if isMedia(f.FileName) {
+			open = "播放"
+			if w >= 70 {
+				open += " · " + playerNames[m.player]
+			}
+		}
 	}
 	copyLabel, export, importList := "复制地址", "导出列表", "导入播放器"
-	if w < 52 {
-		copyLabel, export, importList = "复制", "导出", "导入"
+	if m.player == infuse {
+		importList = "连接指南"
 	}
-	actions := toolbar(w, []button{{"enter", open}, {"d", "下载"}, {"c", copyLabel}}, []button{{"m", export}, {"a", importList}})
+	if w < 56 {
+		copyLabel, export, importList = "复制", "导出", "导入"
+		if m.player == infuse {
+			importList = "指南"
+		}
+	}
+	primary := []button{{"enter", open}}
+	if selected && !f.IsDir() && isMedia(f.FileName) {
+		primary = append(primary, button{"d", "下载"})
+	}
+	primary = append(primary, button{"c", copyLabel})
+	actions := toolbar(w, primary, []button{{"m", export}, {"a", importList}})
 	n := m.rows()
 	if !selected {
 		hint := "文件夹是空的"
 		action := buttons(w, button{"u", "上传文件"}, button{"n", "新建目录"})
-		if b.query != "" {
+		if b.query != "" || b.videosOnly {
 			hint = "没有匹配的文件"
 			action = buttons(w, button{"esc", "清除筛选"})
 		}
 		return m.listFrame(path, tools, place([]line{text(muted.Render(hint)), {}, action}, w, n+1), line{})
 	}
 
+	const panelWidth = 32
 	lw := w
 	var info []line
-	if w >= 96 && n >= 10 {
-		lw -= 30
-		info = m.details()
+	if w >= 100 && n >= 12 {
+		lw -= panelWidth
+		info = m.details(panelWidth - 3)
 	}
-	if len(b.items) > n {
+	scroll := len(b.items) > n
+	if scroll {
 		lw--
 	}
-	dates := lw >= 66
-	meta := "       大小"
-	if dates {
-		meta += "    " + fit("修改时间", 16)
+	dateFormat := ""
+	if lw >= 84 {
+		dateFormat = "2006-01-02 15:04"
+	} else if lw >= 66 {
+		dateFormat = "2006-01-02"
 	}
-	header := "     " + fit("名称", lw-6-lipgloss.Width(meta)) + meta + " "
-	rows := []line{text(soft.Render(header))}
+	meta := ""
+	if lw >= 48 {
+		meta = "       大小"
+	}
+	if dateFormat != "" {
+		meta += "   " + fit("修改时间", len(dateFormat))
+	}
+	header := "    " + fit("名称", lw-5-lipgloss.Width(meta)) + meta + " "
+	rows := make([]line, 1, n+1)
+	rows[0] = text(soft.Render(header))
 	for j := 0; j < n; j++ {
 		i := b.top + j
 		var l line
 		if i < len(b.items) {
 			item := b.items[i]
-			extra := size(item.Size)
-			if item.IsDir() {
-				extra = "文件夹"
-			}
-			extra = spaces(11-lipgloss.Width(extra)) + extra
-			if dates {
-				date := spaces(16)
-				if t := item.ModTime(); !t.IsZero() {
-					date = t.Local().Format("2006-01-02 15:04")
+			extra := ""
+			if meta != "" {
+				extra = size(item.Size)
+				if item.IsDir() {
+					extra = "文件夹"
 				}
-				extra += "    " + date
+				extra = spaces(11-lipgloss.Width(extra)) + extra
+			}
+			if dateFormat != "" {
+				date := spaces(len(dateFormat))
+				if t := item.ModTime(); !t.IsZero() {
+					date = t.Local().Format(dateFormat)
+				}
+				extra += "   " + date
 			}
 			l = fileRow(i, clean(item.FileName), extra, i == b.cursor, item.IsDir(), lw)
 		}
-		rows = append(rows, join(l, track(j, n, b.top, len(b.items))))
+		if scroll {
+			l = join(l, track(j, n, b.top, len(b.items)))
+		}
+		rows = append(rows, l)
 	}
 	if info != nil {
+		divider := edge.Render(" │ ")
+		if scroll {
+			divider = "   "
+		}
 		for i, l := range rows {
 			right := line{}
 			if i < len(info) {
 				right = info[i]
 			}
-			divider := edge.Render(" │ ")
-			if len(b.items) > n {
-				divider = "   "
-			}
-			rows[i] = join(l, text(spaces(w-30-l.width())+divider), right)
+			rows[i] = join(l, text(spaces(w-panelWidth-l.width())+divider), right)
 		}
 	}
 	return m.listFrame(path, tools, rows, actions)
 }
 
-func (m *model) details() []line {
+func (m *model) details(w int) []line {
 	f, _ := m.browser.selected()
-	kind := "文件"
-	if f.IsDir() {
-		kind = "文件夹"
-	} else if ext := filepath.Ext(f.FileName); ext != "" {
-		kind = cut(strings.ToUpper(clean(ext[1:])), 12) + "  ·  " + size(f.Size)
-	} else {
-		kind += "  ·  " + size(f.Size)
+	kind, detail := "文件", size(f.Size)
+	switch {
+	case f.IsDir():
+		kind, detail = "文件夹", ""
+	case isVideo(f.FileName):
+		kind = "▶ 视频"
+	case isMedia(f.FileName):
+		kind = "♪ 音频"
+	case isSubtitle(f.FileName):
+		kind = "≡ 字幕"
 	}
-	lines := []line{text(soft.Render(fit(" 当前选择", 27))), {}, text(aqua.Render(kind))}
-	for _, s := range strings.Split(ansi.Hardwrap(cut(clean(f.FileName), 72), 26, false), "\n") {
-		lines = append(lines, text(bold.Render(s)))
+	name := clean(f.FileName)
+	if !f.IsDir() {
+		if ext := filepath.Ext(name); len(ext) > 1 {
+			detail = cut(strings.ToUpper(ext[1:]), 10) + "  ·  " + detail
+		}
+	}
+	lines := []line{text(soft.Render(fit(" "+kind+"详情", w))), {}, text(aqua.Render(detail))}
+	for _, part := range strings.Split(ansi.Hardwrap(fileLabel(name, 3*w-3), w, false), "\n") {
+		lines = append(lines, text(bold.Render(part)))
 	}
 	if t := f.ModTime(); !t.IsZero() {
-		lines = append(lines, text(muted.Render(t.Local().Format("2006-01-02 15:04"))))
+		lines = append(lines, text(muted.Render("修改于 "+t.Local().Format("2006-01-02 15:04"))))
 	}
-	lines = append(lines, line{}, rule(26), hot("4", blue.Render("播放器   "+playerNames[m.player]+" ›")))
+	lines = append(lines, line{}, rule(w))
+	player := playerNames[m.player]
+	if m.playerFile(m.player) == "" {
+		player += " · 未检测到"
+	}
+	lines = append(lines, hot("4", blue.Render("播放器   "+player+" ›")))
+	state := "配置服务"
 	if m.server != nil {
-		return append(lines, hot("3", aqua.Render("WebDAV   "+size(m.server.speed)+"/s")))
+		state = "本机中转"
+		if m.settings.host != 0 {
+			state = "局域网中转"
+		}
 	}
-	return append(lines, hot("3", blue.Render("WebDAV   配置服务 ›")))
+	lines = append(lines, hot("3", blue.Render("WebDAV   "+state+" ›")))
+	if !f.IsDir() && isMedia(f.FileName) {
+		lines = append(lines, line{}, buttons(w, button{"p", "播放"}, button{"c", "复制地址"}))
+	}
+	return lines
 }
 
 func (m *model) localView(w, h int) []line {
@@ -278,7 +416,7 @@ func (m *model) localView(w, h int) []line {
 	if len(p.entries) > n {
 		lw--
 	}
-	rows := []line{text(soft.Render(fit("     名称", lw)))}
+	rows := []line{text(soft.Render(fit("    名称", lw)))}
 	for j := 0; j < n; j++ {
 		i := p.top + j
 		var l line

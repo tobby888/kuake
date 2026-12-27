@@ -32,6 +32,9 @@ type FileSystem struct {
 	readOnly bool
 	tempDir  string
 	writeMu  sync.Mutex
+	videoMu  sync.Mutex
+	video    *videoBuffer
+	closed   bool
 }
 
 var _ webdav.FileSystem = (*FileSystem)(nil)
@@ -131,23 +134,13 @@ func mapQuarkError(op, name string, err error) error {
 
 func (fs *FileSystem) resolveSegments(ctx context.Context, segs []string) (quark.FileItem, string, error) {
 	parentFID := "0"
-	var current quark.FileItem
 	for i, seg := range segs {
-		items, err := fs.client.ListDir(ctx, parentFID)
+		current, err := fs.client.FindChild(ctx, parentFID, seg)
+		if errors.Is(err, quark.ErrNotFound) {
+			return quark.FileItem{}, "", fmt.Errorf("%w: /%s", quark.ErrNotFound, strings.Join(segs[:i+1], "/"))
+		}
 		if err != nil {
 			return quark.FileItem{}, "", err
-		}
-		found := false
-		for j := range items {
-			if items[j].FileName != seg {
-				continue
-			}
-			current = items[j]
-			found = true
-			break
-		}
-		if !found {
-			return quark.FileItem{}, "", fmt.Errorf("%w: /%s", quark.ErrNotFound, strings.Join(segs[:i+1], "/"))
 		}
 		if i == len(segs)-1 {
 			return current, parentFID, nil
@@ -157,7 +150,7 @@ func (fs *FileSystem) resolveSegments(ctx context.Context, segs []string) (quark
 		}
 		parentFID = current.FID
 	}
-	return current, parentFID, nil
+	return quark.FileItem{}, parentFID, nil
 }
 
 func (fs *FileSystem) resolveParent(ctx context.Context, segs []string) (string, error) {
@@ -175,6 +168,11 @@ func (fs *FileSystem) resolveParent(ctx context.Context, segs []string) (string,
 }
 
 func (fs *FileSystem) resolveInfo(ctx context.Context, clean string, segs []string) (*fileInfo, string, error) {
+	if st, _ := ctx.Value(streamStateKey{}).(*streamState); fs.readOnly && st != nil && st.mediaSeek {
+		if item, ok := fs.client.CachedDownloadItem(segs); ok {
+			return newFileInfo(item, clean), item.PdirFID, nil
+		}
+	}
 	snapshot, _ := ctx.Value(propfindKey{}).(propfindSnapshot)
 	if info := snapshot[clean]; info != nil {
 		return info, info.item.PdirFID, nil

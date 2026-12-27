@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -138,20 +139,48 @@ func (d *dirHandle) Readdir(count int) ([]os.FileInfo, error) {
 
 // remoteFile adapts quark.DownloadReader to webdav.File for GET/HEAD/Range.
 type remoteFile struct {
-	reader  *quark.DownloadReader
-	info    *fileInfo
-	state   *streamState
-	started bool
+	reader    *quark.DownloadReader
+	info      *fileInfo
+	state     *streamState
+	started   bool
+	fs        *FileSystem
+	ctx       context.Context
+	video     *videoBuffer
+	stream    uint64
+	pos       int64
+	limit     int64
+	directEnd int64
+	fromHead  bool
 }
 
 var _ webdav.File = (*remoteFile)(nil)
 
 func (f *remoteFile) Read(p []byte) (int, error) {
 	if f.state != nil && !f.started {
-		f.reader.SetReadLimit(f.state.nextReadLimit())
+		f.limit = f.state.nextReadLimit()
+		if f.limit < 0 {
+			f.limit = f.info.Size()
+		}
+		f.reader.SetReadLimit(f.limit)
+		if f.fs != nil {
+			// An absolute read of the last few MiB can be an index probe,
+			// just like a suffix range. Keep the playback window in place.
+			tail := f.pos > 0 && f.info.Size()-f.pos <= 4<<20
+			playback := f.state.single && !tail && f.limit-f.pos >= videoHead
+			off := int64(-1)
+			if playback && f.state.infuse {
+				off = f.pos
+			}
+			f.fromHead = f.pos == 0
+			// The server owns the cache across Infuse reconnects.
+			f.video, _ = f.fs.videoFor(context.Background(), f.info.item, off, false)
+			if f.video != nil && playback {
+				f.stream = f.video.beginStream()
+			}
+		}
 		f.started = true
 	}
-	n, err := f.reader.Read(p)
+	n, err := f.read(p)
 	if n > 0 && f.state != nil && !f.state.received.Load() {
 		f.state.received.Store(true)
 	}
@@ -162,7 +191,11 @@ func (f *remoteFile) Read(p []byte) (int, error) {
 }
 func (f *remoteFile) Seek(off int64, whence int) (int64, error) {
 	f.started = false
-	return f.reader.Seek(off, whence)
+	f.stream = 0
+	f.directEnd = 0
+	pos, err := f.reader.Seek(off, whence)
+	f.pos = pos
+	return pos, err
 }
 func (f *remoteFile) Close() error               { return f.reader.Close() }
 func (f *remoteFile) Stat() (os.FileInfo, error) { return f.info, nil }
@@ -529,10 +562,14 @@ func (fs *FileSystem) OpenFile(ctx context.Context, name string, flag int, perm 
 		}
 		return nil, mapped
 	}
+	f := &remoteFile{reader: reader, info: info, state: state}
 	if state != nil {
 		typ, _ := info.ContentType(ctx)
+		if strings.HasPrefix(typ, "video/") && reader.EnableVideoPrefetch() {
+			f.fs, f.ctx = fs, ctx
+		}
 		state.header.Set("Content-Type", typ)
 		state.size = info.Size()
 	}
-	return &remoteFile{reader: reader, info: info, state: state}, nil
+	return f, nil
 }

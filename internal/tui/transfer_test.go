@@ -13,9 +13,71 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/kuake/quarkdav/internal/testquark"
 	"github.com/kuake/quarkdav/pkg/quark"
 )
+
+func TestProgressDuringBurstsAndStalls(t *testing.T) {
+	var m meter
+	now := time.Unix(100, 0)
+	m.updateSpeed(now)
+	for i := 1; i <= 8; i++ {
+		if i%2 == 1 {
+			m.bytes.Add(1 << 20)
+		}
+		m.updateSpeed(now.Add(time.Duration(i) * 250 * time.Millisecond))
+	}
+	if m.speed != 2<<20 {
+		t.Fatalf("speed after alternating bursts and gaps = %d, want 2 MiB/s", m.speed)
+	}
+	m.updateSpeed(now.Add(4 * time.Second))
+	if m.speed != 0 {
+		t.Fatalf("stalled transfer still shows %d B/s", m.speed)
+	}
+}
+
+func TestProgressSmoothsOnlyTheBarAndPercentage(t *testing.T) {
+	var m meter
+	now := time.Unix(100, 0)
+	m.updateSpeed(now)
+	m.bytes.Store(6 << 20)
+	var previous int64
+	for frame := 1; frame <= 8; frame++ {
+		m.updateSpeed(now.Add(time.Duration(frame) * progressInterval))
+		if m.shown <= previous || m.shown > m.bytes.Load() {
+			t.Fatalf("frame %d: displayed %d after %d", frame, m.shown, previous)
+		}
+		previous = m.shown
+	}
+	if m.shown != m.bytes.Load() {
+		t.Fatal("progress did not settle during a stall")
+	}
+	m.bytes.Add(6 << 20)
+	m.updateSpeed(now.Add(9 * progressInterval))
+	got := ansi.Strip(progressLine(100, "下载", "movie.mkv", 24<<20, &m).text)
+	if !strings.Contains(got, "12.0 MiB") || strings.Contains(got, "50.0%") {
+		t.Fatalf("burst frame: %s", got)
+	}
+}
+
+func TestProgressLine(t *testing.T) {
+	var m meter
+	render := func(total int64) string {
+		return ansi.Strip(progressLine(76, "下载", "movie.mkv", total, &m).text)
+	}
+	m.bytes.Store(12)
+	if got := render(1000); !strings.Contains(got, "1.2%") || !strings.ContainsAny(got, "▏▎▍▌▋▊▉") {
+		t.Fatalf("missing sub-cell progress: %s", got)
+	}
+	m.bytes.Store(9999)
+	if got := render(10000); strings.Contains(got, "100%") || strings.Contains(got, "100.0%") {
+		t.Fatalf("rounded up to completion: %s", got)
+	}
+	if got := render(0); strings.Contains(got, "100") {
+		t.Fatalf("unknown target shown as complete: %s", got)
+	}
+}
 
 func transferClient(t *testing.T, rt http.RoundTripper) (*quark.Client, *testquark.Server, context.Context) {
 	t.Helper()

@@ -3,6 +3,7 @@ package dav
 import (
 	"context"
 	"mime"
+	"net/http"
 	"path"
 	"strings"
 
@@ -28,6 +29,9 @@ var mediaTypes = map[string]string{
 	".webm": "video/webm",
 	".flv":  "video/x-flv",
 	".wmv":  "video/x-ms-wmv",
+	".vob":  "video/mpeg",
+	".3gp":  "video/3gpp",
+	".rmvb": "video/vnd.rn-realvideo",
 	".m3u":  "audio/x-mpegurl",
 	".m3u8": "application/vnd.apple.mpegurl",
 	".mka":  "audio/x-matroska",
@@ -42,6 +46,24 @@ var mediaTypes = map[string]string{
 	".ass":  "text/x-ssa",
 	".ssa":  "text/x-ssa",
 	".vtt":  "text/vtt",
+}
+
+// IsVideo reports whether the file has a known video extension.
+func IsVideo(name string) bool {
+	return strings.HasPrefix(mediaTypes[strings.ToLower(path.Ext(name))], "video/")
+}
+
+// Conditional requests must evaluate validators against the normal listing.
+func isMediaSeek(r *http.Request) bool {
+	if r.Method != http.MethodGet || mediaTypes[strings.ToLower(path.Ext(r.URL.Path))] == "" {
+		return false
+	}
+	for name := range r.Header {
+		if strings.HasPrefix(name, "If-") {
+			return false
+		}
+	}
+	return true
 }
 
 // ContentType is used for both DAV:getcontenttype and HTTP responses. Always

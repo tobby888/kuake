@@ -2,6 +2,8 @@ package tui
 
 import (
 	"bufio"
+	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
@@ -12,8 +14,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/kuake/quarkdav/internal/dav"
 	"github.com/kuake/quarkdav/pkg/quark"
 )
 
@@ -26,12 +30,16 @@ const (
 
 var playerNames = []string{"PotPlayer", "Infuse", "VLC", "mpv"}
 
+func isVideo(name string) bool {
+	return dav.IsVideo(name) || strings.EqualFold(path.Ext(name), ".iso")
+}
+
 func isMedia(name string) bool {
 	switch strings.ToLower(path.Ext(name)) {
-	case ".mkv", ".mp4", ".m4v", ".mov", ".avi", ".webm", ".m2ts", ".ts", ".mpg", ".mpeg", ".flv", ".wmv", ".rmvb", ".iso", ".vob", ".mts", ".3gp", ".m4a", ".mp3", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".alac", ".ape":
+	case ".mka", ".m4a", ".mp3", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".alac", ".ape":
 		return true
 	}
-	return false
+	return isVideo(name)
 }
 
 func childEnvironment() []string {
@@ -101,12 +109,82 @@ func (m *model) playerKey(key string) tea.Cmd {
 	return nil
 }
 
-func (m *model) play(addr string) tea.Cmd {
-	if m.scanning && m.playerFile(m.player) == "" {
+type videoBuffer struct {
+	meter
+	total      atomic.Int64
+	server     *server
+	item       quark.FileItem
+	file, addr string
+	cancel     context.CancelFunc
+}
+
+type bufferReady struct {
+	buffer *videoBuffer
+	err    error
+}
+
+func (m *model) play(item quark.FileItem, addr string) tea.Cmd {
+	file := m.playerFile(m.player)
+	if m.scanning && file == "" {
 		m.say("正在检测播放器，请稍后再试", false)
 		return nil
 	}
-	return launchPlayer(m.player, m.playerFile(m.player), addr)
+	if m.player != infuse || m.options.DisablePrefetch || item.Size <= 0 || !dav.IsVideo(item.FileName) || resolvePlayerPath(infuse, file) == "" {
+		return launchPlayer(m.player, file, addr)
+	}
+	m.cancelStaleBuffer()
+	if m.buffer != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	b := &videoBuffer{server: m.server, item: item, file: file, addr: addr, cancel: cancel}
+	m.startMeter(&b.meter)
+	m.buffer = b
+	m.say("", false)
+	return func() tea.Msg {
+		err := b.server.fs.Prebuffer(ctx, item, func(done, total int64) {
+			b.total.Store(total)
+			b.bytes.Store(done)
+		})
+		return bufferReady{b, err}
+	}
+}
+
+func (m *model) cancelBuffer() {
+	if m.buffer != nil {
+		m.listBody = ""
+		m.buffer.cancel()
+		m.buffer = nil
+	}
+}
+
+// A successful command can be queued while the user changes the selection.
+func (m *model) cancelStaleBuffer() {
+	b := m.buffer
+	if b == nil {
+		return
+	}
+	item, ok := m.browser.selected()
+	if !ok || item.FID != b.item.FID || m.browser.loading != nil || m.server != b.server ||
+		m.player != infuse || m.playerFile(infuse) != b.file || m.confirmQuit || m.ctx.Err() != nil {
+		m.cancelBuffer()
+	}
+}
+
+func (m *model) finishBuffer(v bufferReady) tea.Cmd {
+	m.cancelStaleBuffer()
+	if m.buffer == nil || m.buffer != v.buffer {
+		return nil
+	}
+	m.cancelBuffer()
+	// A missing or full temp volume still allows direct WebDAV streaming.
+	// Keep reporting upstream failures instead of retrying them in Infuse.
+	var local *os.PathError
+	if v.err != nil && !errors.As(v.err, &local) {
+		m.say("预缓存失败，"+reason(v.err), true)
+		return nil
+	}
+	return launchPlayer(infuse, v.buffer.file, v.buffer.addr)
 }
 
 func launchPlayer(id int, file, addr string) tea.Cmd {
@@ -135,50 +213,70 @@ func launchPlayer(id int, file, addr string) tea.Cmd {
 
 var errEmptyList = errors.New("empty playlist")
 
-func writePlaylist(s *server, localDir, remoteDir string, items []quark.FileItem) (string, error) {
+type playlist struct {
+	name string
+	info os.FileInfo
+}
+
+func playlistItem(item quark.FileItem) bool {
+	return !item.IsDir() && isMedia(item.FileName) && quark.ValidateName(item.FileName) == nil
+}
+
+// Reuse imports without keeping old directory listings in memory.
+func playlistKey(remoteDir string, items []quark.FileItem) string {
+	h := sha256.New()
+	h.Write([]byte(remoteDir))
+	for _, item := range items {
+		if playlistItem(item) {
+			h.Write([]byte{0})
+			h.Write([]byte(item.FileName))
+		}
+	}
+	return string(h.Sum(nil))
+}
+
+func writePlaylist(s *server, localDir, remoteDir string, items []quark.FileItem) (playlist, error) {
 	if err := os.MkdirAll(localDir, 0700); err != nil {
-		return "", err
+		return playlist{}, err
 	}
 	file, err := os.CreateTemp(localDir, "QuarkDAV-*.m3u8")
 	if err != nil {
-		return "", err
+		return playlist{}, err
 	}
 	w := bufio.NewWriter(file)
 	_, _ = fmt.Fprintln(w, "#EXTM3U")
 	count := 0
 	for _, item := range items {
-		if item.IsDir() || !isMedia(item.FileName) || quark.ValidateName(item.FileName) != nil {
+		if !playlistItem(item) {
 			continue
 		}
 		count++
 		_, _ = fmt.Fprintf(w, "#EXTINF:-1,%s\n%s\n", clean(item.FileName), s.url(path.Join(remoteDir, item.FileName)))
 	}
-	err = w.Flush()
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
+	info, err := file.Stat()
+	err = errors.Join(err, w.Flush(), file.Close())
 	if count == 0 {
 		err = errEmptyList
 	}
 	if err != nil {
-		_ = os.Remove(file.Name())
-		return "", err
+		removeOwnedFile(file.Name(), info)
+		return playlist{}, err
 	}
-	return file.Name(), nil
+	return playlist{file.Name(), info}, nil
 }
 
 func (m *model) exportPlaylist(open bool) tea.Cmd {
+	if open && m.player == infuse {
+		m.page = players
+		m.say("在 Infuse 中添加 WebDAV 共享并收藏此文件夹", false)
+		return nil
+	}
 	if m.server == nil {
 		m.say("请按 3 启动 WebDAV，再导出播放列表", true)
 		return nil
 	}
 	s, remoteDir, items := m.server, m.browser.dir(), m.browser.items
 	id, exe := m.player, m.playerFile(m.player)
-	if open && id == infuse {
-		m.page = players
-		m.say("请在 Infuse 添加 WebDAV 共享并收藏此文件夹", false)
-		return nil
-	}
 	if open && exe == "" {
 		m.page = players
 		if m.scanning {
@@ -188,22 +286,51 @@ func (m *model) exportPlaylist(open bool) tea.Cmd {
 		}
 		return nil
 	}
-	localDir, err := filepath.Abs(filepath.Join(filepath.Dir(m.session), "playlists"))
+	dir := filepath.Join(filepath.Dir(m.session), "playlists")
+	if open {
+		dir = os.TempDir()
+	}
+	localDir, err := filepath.Abs(dir)
 	if err != nil {
 		m.say("无法定位播放列表目录", true)
 		return nil
 	}
 	return func() tea.Msg {
-		name, err := writePlaylist(s, localDir, remoteDir, items)
+		var key string
+		if open {
+			key = playlistKey(remoteDir, items)
+			// Players can read the file asynchronously after launch. Keep
+			// imports until this server stops, including during a second import.
+			s.playlistMu.Lock()
+			defer s.playlistMu.Unlock()
+			if s.stopped {
+				return notice{"WebDAV 已停止，请重新启动服务", true}
+			}
+			if p, ok := s.playlists[key]; ok {
+				if current, err := os.Lstat(p.name); err == nil && os.SameFile(current, p.info) {
+					return launchPlayer(id, exe, p.name)()
+				}
+			}
+		}
+		p, err := writePlaylist(s, localDir, remoteDir, items)
 		if err == errEmptyList {
 			return notice{"当前列表没有可播放媒体", true}
 		}
 		if err != nil {
-			return notice{"无法导出播放列表，请检查配置目录权限", true}
+			return notice{"无法写入播放列表，请检查目录权限和磁盘空间", true}
 		}
-		if open {
-			return launchPlayer(id, exe, name)()
+		if !open {
+			return notice{"已导出 " + p.name, false}
 		}
-		return notice{"已导出 " + name, false}
+		msg := launchPlayer(id, exe, p.name)()
+		if result, ok := msg.(notice); ok && result.failed {
+			removeOwnedFile(p.name, p.info)
+			return msg
+		}
+		if s.playlists == nil {
+			s.playlists = make(map[string]playlist)
+		}
+		s.playlists[key] = p
+		return msg
 	}
 }

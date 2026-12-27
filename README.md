@@ -30,7 +30,7 @@ Copy-Item .\dist\quarkdav.exe "$env:TEMP\quarkdav.exe" -Force
 | 页面 | 常用操作 |
 | --- | --- |
 | `1 账号` | 首次使用按 `Enter` 扫码，用夸克 App 确认。窗口较小时按 `o` 打开临时二维码图片。也可按 `c` 粘贴 Cookie。已有会话会自动校验，按 `s` 可重新扫码。 |
-| `2 文件` | `↑↓` 选中，`Enter` 进入目录，`←` 返回，`/` 筛选当前目录，`Esc` 清除筛选，`r` 刷新，`n` 新建目录。支持 Home、End 和翻页键。 |
+| `2 文件` | `↑↓` 选中，`Enter` 打开或播放，`←` 返回，`v` 切换仅视频，`/` 按文件名筛选，`Esc` 清除筛选，`r` 刷新，`n` 新建目录。支持 Home、End 和翻页键。 |
 | `3 服务` | 默认仅本机。用 `t` 改端口，`h` 切换本机或具体局域网 IPv4，`u` 和 `p` 设置 WebDAV 用户名和密码。按 `Enter` 启动，`s` 停止。 |
 | `4 播放器` | 用 `← →` 选择本机播放器，`r` 重新检测，`e` 指定程序或安装目录，`c` 复制服务地址。服务运行时按 `Enter` 返回文件页。 |
 
@@ -50,12 +50,24 @@ Copy-Item .\dist\quarkdav.exe "$env:TEMP\quarkdav.exe" -Force
 
 安装或移动播放器后按 `r` 刷新。便携版可按 `e` 粘贴可执行文件或安装目录的绝对路径，macOS 也可以指定应用的 `.app` 路径。手动路径优先，清空输入并确认即可恢复自动检测。检测过程不会启动播放器。
 
-**本机播放** 在第 3 页启动服务，在第 4 页选好播放器。回到文件页选中媒体后按 `p` 直接播放，或按 `c` 复制文件 URL。按 `m` 把当前筛选结果中的音视频导出到会话文件旁的 `playlists` 目录，按 `a` 导出并在 PotPlayer、VLC 或 mpv 中打开。列表仅包含当前目录的媒体，不递归，也不包含密码、Cookie 或 CDN 签名。请保持服务运行，换端口后需重新导出。
+**本机播放** 在文件页选中视频，按 `Enter`、`p` 或双击。若 WebDAV 尚未运行，请核对片名、播放器和监听范围，按 `Enter` 启动并播放，或按 `Esc` 返回。也可在第 3 页单独启动服务，在第 4 页更换播放器。播放期间请保持终端和服务运行。
+
+**选集与列表** 文件名中的数字按数值排序，第 2 集排在第 10 集前。按 `v` 隐藏当前目录中的文件夹、音频、字幕和其他文件，可叠加 `/` 关键词筛选。刷新会保留筛选和当前选中项。长片名优先保留首尾，宽屏右侧显示文件详情与播放入口。
+
+- `c` 复制当前文件的 WebDAV 地址。
+- `a` 用 PotPlayer、VLC 或 mpv 打开当前列表。相同内容复用同一份临时 M3U8，停止服务时清理。使用 Infuse 时此键打开连接指南。
+- `m` 将 M3U8 保存到会话文件旁的 `playlists` 目录，停止服务后仍保留。列表只包含当前筛选结果中的音视频，不递归，也不包含密码、Cookie 或 CDN 签名。更换端口后需重新导出。
 
 - **Windows** 优先读取当前用户和系统的 32 位、64 位注册表，检查 App Paths、厂商安装记录、文件关联和卸载项中的安装路径，再检查常见目录和 PATH。安装在其他盘符的 PotPlayer 可以通过注册记录找到。也可按 [Alt+F12 连接 WebDAV](https://www.appinn.com/potplayer-webdav-alist/)，主机填 `127.0.0.1`，端口按界面填写，路径为 `/`，关闭 SSL。
 - **macOS** 检查系统和当前用户的 Applications 目录，再通过 Spotlight 查询其他位置。Infuse 需要有效的应用包，按 `e` 可手动选择 `Infuse.app`。
 - **Infuse** 在同一可信网络内，先在第 3 页停止已有服务，按 `h` 选择电脑在此局域网的 IP，设置专用用户名和密码再启动。在手机或 Apple TV 的 [Infuse 添加文件或共享](https://support.firecore.com/hc/en-us/articles/215090977-Streaming-From-a-Mac-PC-or-NAS)，选择 WebDAV，填写第 4 页的主机、端口与路径以及刚设置的账号密码，保存后可收藏媒体目录。跨设备不能填写 `127.0.0.1`。在安装 Infuse 的 Mac 上也可用 `p` 调用 [Infuse 播放接口](https://support.firecore.com/hc/en-us/articles/215090997-API-for-Third-Party-Apps-Services)。
 - **VLC 和 mpv** 可以通过 PATH 或自定义路径直接调用。需要认证时，请在播放器内登录，或改用支持 WebDAV 认证的客户端。
+
+**Infuse 滚动缓存** 在 Mac 终端启动 Infuse 时，最多先缓存 8 MiB。按 `x` 可取消。直接从 Infuse 的 WebDAV 目录打开时，片头数据一到就开始返回。临时目录无法写入时可回退到直接中转。
+
+- 播放器读过片头后，前方按约 60 秒估算，最多 64 MiB。时长未知时按文件大小的 10% 估算，最多 32 MiB。后方只保留已下载的最多 16 MiB。拖动后优先读取目标位置，不再主动下载跳过的部分。
+- 只为一部视频保留滚动缓存。闲置约 2 分钟、换片或停止服务时释放。文件、服务和播放器页底栏显示中转速度与视频缓存大小。点击「清除缓存」或按 `b` 可立即清除，不影响网盘内容和已下载文件。
+- WebDAV 看到的是播放器的读取位置，可能领先于当前画面。高码率、网络抖动或大幅回拖时仍可能等待。若希望关闭下载预取和视频磁盘缓存，可使用 `tui --no-prefetch` 或 `serve --no-prefetch`。
 
 TUI 的 WebDAV 始终为只读中转。局域网 HTTP 没有传输加密，只在可信网络使用独立的 WebDAV 密码，不要使用夸克账号密码。请勿映射公网端口，或通过反向代理、隧道向公网提供服务。
 
@@ -69,7 +81,7 @@ TUI 的 WebDAV 始终为只读中转。局域网 HTTP 没有传输加密，只�
 - **WebDAV**：`PROPFIND`、`GET`、`HEAD`、`Range`、`MKCOL`、`PUT`（新建与同名覆盖）、`DELETE`、`MOVE`、`COPY`、`LOCK`/`UNLOCK`、`OPTIONS`。
 - **上传**：先算整文件 MD5/SHA1，支持夸克秒传；未命中秒传时走 OSS 分片直传。整个 PUT 先落到本地临时文件并确认完整接收，成功上传后才向 WebDAV 客户端返回成功。
 - **安全覆盖**：同名覆盖先把旧条目改成隐藏备份名，新内容上传失败时恢复旧文件名与内容；服务内部写操作串行化。
-- **大文件读取** 支持精确 Range、单段预取、短读续传、并发取链合并与过期签名刷新。默认 4 MiB 一段，播放器进度跳转时取消旧预取。
+- **大文件读取** 支持精确 Range、短读续传、并发取链合并与过期签名刷新。WebDAV 视频播放可同时读取当前段和后两段，跳转时取消旧预取。
 - **媒体扫描** 中转模式下 HEAD 和 PROPFIND 使用列表元数据，常见视频、音频和字幕类型有固定映射。开始读取正文时才获取下载链接。
 - **访问范围** 仅允许本机回环或手动指定的私网 IP。私网必须启用 Basic Auth。本机模式和 TUI 禁用 302。
 - **隐私**：日志不输出 Cookie、`Authorization`、二维码 token、票据或下载签名。
@@ -163,11 +175,11 @@ $env:QUARKDAV_PASSWORD = '换成你自己的强密码'
 | `--user` / `--password` | 空 | WebDAV Basic Auth 凭据；两者必须同时设置。推荐用环境变量 `QUARKDAV_USER` / `QUARKDAV_PASSWORD`，避免密码出现在进程参数里 |
 | `--session` | 用户配置目录 `quarkdav/session.json` | 登录会话文件路径 |
 | `--read-only` | 关闭 | 只读模式。`PUT`、`MKCOL`、`DELETE`、`MOVE`、`COPY`、`LOCK`、`UNLOCK`、`PROPPATCH` 等写方法统一返回 `403` |
-| `--temp-dir` | 系统临时目录 | 上传暂存目录；程序会以 `0700` 权限创建 |
+| `--temp-dir` | 系统临时目录 | 上传暂存和视频预缓存目录，程序会以 `0700` 权限创建 |
 | `--quiet` | 关闭 | 不输出访问日志和内部错误日志 |
 | `--download-mode` | `relay` | 回环仅支持中转。`redirect` 仅在 CLI 显式绑定带认证的私网 IP 时可选 |
 | `--segment-mib` | `4` | 每个下载请求的分段上限，取值 1 到 32。也可用于 `tui` |
-| `--no-prefetch` | 关闭 | 显式禁用下一段预取。也可用于 `tui` |
+| `--no-prefetch` | 关闭 | 禁用下载预取和 Infuse 滚动缓存。也可用于 `tui` |
 
 环境变量 `QUARK_COOKIE` 若存在，会**优先于**会话文件，适合临时覆盖；从该环境变量启动时不会把临时 Cookie 写回磁盘。正常从会话文件启动时，服务运行中 Cookie 轮换（例如 `__puus` 更新）会自动保存。
 
@@ -211,17 +223,18 @@ curl.exe -u alice:secret -X DELETE http://127.0.0.1:8080/docs/renamed.bin
 
 ### 路径与目录
 
-- 夸克按 FID 管理文件；WebDAV 路径通过逐级读取目录列表解析，目录列表有 5 秒缓存。所有写操作都会使缓存失效，并在改动前刷新相关目录，降低外部变更与缓存不一致的概率。
+- 夸克按 FID 管理文件。WebDAV 按文件名索引逐级查找，并发查询同一目录时共用一次加载。目录列表默认缓存 5 秒。扫描媒体库时最多保留 64 个已加载目录、合计 16,384 项。单个超大目录可单独保留。所有写操作都会使缓存失效，并在改动前刷新相关目录，降低外部变更与缓存不一致的概率。
+- 只读中转时，播放器对已取链媒体发起不带条件头的 Range 请求，可复用 30 秒内的目录信息。其他客户端刚替换同名文件时，拖动进度条可能短暂读到旧文件。刷新目录或清空缓存后会使用新信息。
 - 列表中的 HTML 实体（如 `&amp;`）会解码为真实文件名。包含 `/`、NUL、`.`、`..` 或无法表示为单个路径段的名字不会暴露给 WebDAV。
 - 如果账号里同一目录出现两个同名条目，只暴露列表顺序中的第一个；WebDAV 路径无法同时寻址两个同名项。
 - 读取使用 `/1/clouddrive/file/sort` 分页直到服务器报告结束；分页终止优先参考响应 metadata 的 `_total`/`_count`，并带有防重复页保护。
 
 ### 读取与下载
 
-- `GET`、`HEAD`、`Range` 由 `x/net/webdav` 的 `ServeContent` 驱动 `DownloadReader`。读取指针通过新的 Range 请求定位，不缓存完整文件。
+- `GET`、`HEAD`、`Range` 由 `x/net/webdav` 的 `ServeContent` 驱动 `DownloadReader`。未命中片头缓存的部分通过新的 Range 请求定位。
 - 下载逻辑按官方桌面客户端 **7.7.5.1119** 复现：默认 User-Agent 带融合窗口后缀 `quark-cloud-drive/2.5.40 Channel/pckk_other_ch`；`POST /1/clouddrive/file/download` 发送 `support_error_code: ["41060"]`；发送 `fids` 后取 `data[0].download_url`。实测不带该桌面后缀（例如普通 Chrome UA 或只有 `QuarkPC/7.7.5.1119`）请求 6 GB 文件会得到 HTTP 400 / `code=23018 download file size limit`，带后缀即返回链接。
 - CDN Range 请求携带账号 Cookie 和官方 `Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0`，使用闭区间 `Range: bytes=start-end`，只接受 200/206。实测不带 Cookie 的 CDN 请求返回 412（Tengine）。
-- 默认 4 MiB 一段，读到本段一半时可提前建立下一段请求。每个读取器最多预开一段，不需要把整段读入内存。中断时从首个未交付字节继续，打开和恢复共用每段 3 次尝试预算。支持 Range 的 CDN 只收到播放器实际需要的区间，例如 `bytes=0-1` 仅请求两个字节。
+- 默认 4 MiB 一段。WebDAV 视频跳转到非零位置时，前 4 MiB 按每段最多 2 MiB 读取，可提前接收后两段数据，按顺序交给播放器。每段预读缓冲上限 1 MiB，每个视频流另外复用最多 1 MiB 空闲缓冲。快速跳转可能消耗少量未播放的流量。普通下载仍只预开下一段。中断时从首个未交付字节继续，打开和恢复共用每段 3 次尝试预算。除 Infuse 滚动缓存外，预取受请求区间限制，例如 `bytes=0-1` 仅向支持 Range 的 CDN 请求两个字节。
 - 签名 URL 最多缓存 1024 项，不按固定 TTL 过期，而是复现官方 `checkDownloadUrlExpired()`：取 `auth_key=<数字>`（否则 `Expires=<数字>`），距该时间不足 1800 秒即视为过期；两个字段都不是数字时不会主动刷新，只依赖 CDN 拒绝后刷新。CDN 返回 401/403/412 时逐出缓存并重新请求 `/file/download`；网络错误、5xx 和上述认证类状态按官方 `retryThrow(fn, 2, 400)` 最多尝试 3 次（间隔 400ms）。404 映射为不存在；416 在越过已知文件尾部时当作 EOF。
 - 非成功 CDN 响应若 `Content-Type` 为 `application/xml`，只提取 `<Code>`；否则只报告 HTTP 状态与状态文本，不把响应体写入错误或日志。`code` 23018/38001/41060/25004 映射为 `ErrDownloadUnsupported`，并附带官方错误表的提示（如 `文件不支持下载`、`版权文件不支持下载`、`文件总大小超限`）。
 - 中转模式下，HEAD、PROPFIND、304 和无效 Range 不申请下载链接。GET 首字节前失败时，拒绝下载返回 403，上游失败返回 502，缺失返回 404，限流返回 429。HEAD 成功仅表明元数据可读。
@@ -278,6 +291,9 @@ pkg/quark/                    夸克私有 API SDK（可独立导入）
 internal/dav/                 x/net/webdav 适配层
   fs.go                       FileSystem：Stat/Mkdir/Rename/RemoveAll/OpenFile
   handles.go                  目录句柄、远程下载文件、临时文件上传与覆盖恢复
+  prebuffer.go                Infuse 启播预缓存与 WebDAV 范围复用
+  video_window.go             滚动窗口、并发分块下载与过期块清理
+  video_duration.go           解析 MKV 和 MP4 片头时长
   handler.go                  Basic Auth、PUT 完整性跟踪、GET/HEAD 下载错误响应层、只读拦截、访问日志
   redirect.go                 下载交付模式（relay 中转 / redirect 302）解析与重定向中间件
 internal/testquark/mock.go    内存夸克模拟服务（校验 OSS auth_meta 与提交 XML）

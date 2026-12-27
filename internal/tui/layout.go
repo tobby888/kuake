@@ -144,8 +144,10 @@ func toolbar(w int, left, right []button) line {
 // Show the keyboard equivalent on each button whenever the group fits.
 func buttons(w int, items ...button) line {
 	total := len(items) - 1
+	compact := total
 	for _, b := range items {
 		total += 4 + lipgloss.Width(keyName(b.key)+b.label)
+		compact += 2 + lipgloss.Width(b.label)
 	}
 	var parts []line
 	for i, b := range items {
@@ -163,7 +165,10 @@ func buttons(w int, items ...button) line {
 		if total <= w {
 			label = keyName(b.key) + "  " + label
 		}
-		parts = append(parts, hot(b.key, style.Render(" "+label+" ")))
+		if compact <= w {
+			label = " " + label + " "
+		}
+		parts = append(parts, hot(b.key, style.Render(label)))
 	}
 	return join(parts...)
 }

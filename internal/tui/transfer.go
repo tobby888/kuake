@@ -160,18 +160,39 @@ func (m *model) pickerKey(key string) tea.Cmd {
 	return nil
 }
 
+type speedSample struct {
+	at    time.Time
+	bytes int64
+}
+
 type meter struct {
-	bytes       atomic.Int64
-	last        time.Time
-	prev, speed int64
+	bytes        atomic.Int64
+	shown, speed int64
+	samples      []speedSample
 }
 
 func (s *meter) updateSpeed(now time.Time) {
 	n := s.bytes.Load()
-	if !s.last.IsZero() && now.After(s.last) {
-		s.speed = int64(float64(n-s.prev) / now.Sub(s.last).Seconds())
+	// Ease bursts over several frames without predicting unwritten bytes.
+	s.shown += (n - s.shown + 2) / 3
+	if len(s.samples) > 0 {
+		last := s.samples[len(s.samples)-1]
+		if now.Sub(last.at) < 200*time.Millisecond {
+			return
+		}
+		if n == last.bytes {
+			s.shown = n
+		}
 	}
-	s.prev, s.last = n, now
+	// Use actual writes over the last two seconds, independent of frame rate.
+	for len(s.samples) > 1 && now.Sub(s.samples[1].at) >= 2*time.Second {
+		s.samples = s.samples[1:]
+	}
+	s.samples = append(s.samples, speedSample{now, n})
+	first := s.samples[0]
+	if elapsed := now.Sub(first.at); elapsed > 0 {
+		s.speed = int64(float64(n-first.bytes) / elapsed.Seconds())
+	}
 }
 
 type transfer struct {
@@ -200,6 +221,7 @@ func (m *model) startTransfer() tea.Cmd {
 	ctx, cancel := context.WithCancel(m.ctx)
 	t := &transfer{item: p.item, upload: p.upload, local: filepath.Join(p.dir, name),
 		parent: folderID(m.browser.trail), cancel: cancel, done: make(chan struct{})}
+	m.startMeter(&t.meter)
 	m.picker, m.job, m.localDir = nil, t, p.dir
 	m.say("", false)
 	result := make(chan doneMsg, 1)

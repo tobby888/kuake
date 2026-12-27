@@ -80,7 +80,8 @@ type Options struct {
 	// DownloadSegmentSize bounds each CDN Range request. Zero uses 4 MiB.
 	DownloadSegmentSize int64
 	// DisablePrefetch keeps a single CDN request in flight per reader.
-	// By default, sequential reads overlap at most one subsequent range.
+	// By default, sequential reads overlap one subsequent range, or two
+	// for readers using EnableVideoPrefetch.
 	DisablePrefetch bool
 }
 
@@ -98,8 +99,8 @@ type Client struct {
 	// client_info for the independent native account protocol.
 	nativeDevice nativeAccountDevice
 
-	cacheMu  sync.RWMutex
-	dirCache map[string]dirCacheEntry
+	cacheMu  sync.Mutex
+	dirCache map[string]*dirCacheEntry
 
 	dlMu      sync.Mutex
 	dlCache   map[string]downloadLink
@@ -112,8 +113,10 @@ type Client struct {
 }
 
 type dirCacheEntry struct {
-	items   []FileItem
-	expires time.Time
+	done   chan struct{}
+	dir    *dirSnapshot
+	err    error
+	loaded time.Time
 }
 
 // NewClient builds a client around a cookie store. store may be nil.
@@ -170,7 +173,7 @@ func NewClient(store *CookieStore, opts Options) *Client {
 		opts:                opts,
 		profile:             profile,
 		store:               store,
-		dirCache:            make(map[string]dirCacheEntry),
+		dirCache:            make(map[string]*dirCacheEntry),
 		dlCache:             make(map[string]downloadLink),
 		dlPending:           make(map[string]*downloadFlight),
 		downloadSegmentSize: opts.DownloadSegmentSize,
@@ -585,7 +588,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 // out-of-band mutation (for example after editing files in another client).
 func (c *Client) InvalidateCache() {
 	c.cacheMu.Lock()
-	c.dirCache = make(map[string]dirCacheEntry)
+	c.dirCache = make(map[string]*dirCacheEntry)
 	c.cacheMu.Unlock()
 }
 

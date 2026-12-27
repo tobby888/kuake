@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,10 +35,30 @@ func defaultSettings() settings {
 
 type server struct {
 	*http.Server
+	fs *dav.FileSystem
 	meter
 	active atomic.Int64
+
+	playlistMu sync.Mutex
+	playlists  map[string]playlist
+	stopped    bool
 }
 type serverStopped struct{ server *server }
+
+func (s *server) Close() error {
+	s.playlistMu.Lock()
+	s.stopped = true
+	for _, p := range s.playlists {
+		removeOwnedFile(p.name, p.info)
+	}
+	s.playlists = nil
+	s.playlistMu.Unlock()
+	err := s.Server.Close()
+	if s.fs != nil {
+		err = errors.Join(err, s.fs.Close())
+	}
+	return err
+}
 
 func (s *server) url(path string) string {
 	return (&url.URL{Scheme: "http", Host: s.Addr, Path: path}).String()
@@ -70,9 +91,10 @@ func startServer(c *quark.Client, cfg settings) (*server, tea.Cmd, error) {
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
+		fs.Close()
 		return nil, nil, errors.New("监听失败，请检查地址或换一个端口")
 	}
-	s := &server{Server: &http.Server{Addr: listener.Addr().String(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}}
+	s := &server{fs: fs, Server: &http.Server{Addr: listener.Addr().String(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}}
 	h := dav.NewHandler(fs, dav.ServerOptions{Username: cfg.user, Password: cfg.password, DownloadMode: dav.DownloadRelay})
 	s.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -104,6 +126,10 @@ func (m *model) serviceKey(key string) tea.Cmd {
 	}
 	cfg := &m.settings
 	switch key {
+	case "esc":
+		if m.playAfterStart != "" {
+			return m.goTo(files)
+		}
 	case "h", "left", "right":
 		if len(cfg.hosts) == 1 {
 			cfg.hosts = defaultSettings().hosts
@@ -125,12 +151,24 @@ func (m *model) serviceKey(key string) tea.Cmd {
 	case "p":
 		return m.edit(password, "")
 	case "enter":
+		if m.playAfterStart != "" {
+			item, ok := m.browser.selected()
+			if !ok || item.FID != m.playAfterStart || m.browser.loading != nil {
+				m.goTo(files)
+				m.say("目录已变化，请重新选择播放文件", true)
+				return nil
+			}
+		}
 		s, cmd, err := startServer(m.client, *cfg)
 		if err != nil {
 			m.say(err.Error(), true)
 			return nil
 		}
 		m.server = s
+		if m.playAfterStart != "" {
+			m.goTo(files)
+			return tea.Batch(cmd, m.fileKey("p"))
+		}
 		m.page = players
 		m.say("服务已启动 · 保持终端打开即可播放", false)
 		return cmd

@@ -17,7 +17,20 @@ func (m *model) span() int {
 }
 
 func (m *model) View() string {
-	rows := m.layout()
+	// Meter ticks only change the footer. Keep the rendered list until
+	// the next input, resize or asynchronous result.
+	if m.listBody != "" {
+		return m.listBody + renderLines(m.withMargin(m.footer(m.span())))
+	}
+	rows, n := m.layout()
+	if m.meterTick && n > 0 {
+		m.listBody = renderLines(rows[:n]) + "\n"
+		return m.listBody + renderLines(rows[n:])
+	}
+	return renderLines(rows)
+}
+
+func renderLines(rows []line) string {
 	lines := make([]string, len(rows))
 	for i, l := range rows {
 		lines[i] = l.text
@@ -25,19 +38,20 @@ func (m *model) View() string {
 	return strings.Join(lines, "\n")
 }
 
-func (m *model) layout() []line {
+func (m *model) layout() ([]line, int) {
 	if m.width < 40 || m.height < 15 {
 		lines := []line{text(cut("请扩大终端至 40 × 15 以上", m.width))}
 		if m.height > 1 {
 			lines = append(lines, text(cut("Ctrl+C 退出", m.width)))
 		}
-		return lines
+		return lines, 0
 	}
 	if m.auth != nil && m.auth.qr != "" && !m.confirmQuit {
-		return m.qrView()
+		return m.qrView(), 0
 	}
 	w, h := m.span(), m.height
 	var rows []line
+	var listEnd int
 	switch {
 	case m.confirmQuit, m.field != noField, m.auth != nil, m.confirmingUpload():
 		rows = m.dialog(w, h)
@@ -52,6 +66,7 @@ func (m *model) layout() []line {
 			body = m.accountView(w, bh)
 		case m.page == files:
 			body = m.fileView(w, bh)
+			listEnd = h - len(foot)
 		case m.page == service:
 			body = m.serviceView(w, bh)
 		case m.page == players:
@@ -63,6 +78,11 @@ func (m *model) layout() []line {
 		}
 		rows = append(rows[:h-len(foot)], foot...)
 	}
+	return m.withMargin(rows), listEnd
+}
+
+func (m *model) withMargin(rows []line) []line {
+	w := m.span()
 	margin := text(spaces((m.width - w) / 2))
 	for i, l := range rows {
 		if l.text != "" {
@@ -73,13 +93,29 @@ func (m *model) layout() []line {
 }
 
 func (m *model) header(w int) []line {
-	brand := text(badge.Render(" Q ") + bold.Render("  QuarkDAV"))
+	brand := text(badge.Render(" Q ") + bold.Render(" QuarkDAV"))
 	if m.picker != nil {
 		title := "选择下载位置"
 		if m.picker.upload {
 			title = "选择上传文件"
 		}
 		return []line{sides(brand, buttons(w, button{"esc", "取消"}), w), text(aqua.Render(title)), rule(w)}
+	}
+
+	name := muted.Render("○ 未登录")
+	if m.client != nil {
+		name = aqua.Render("● ") + bold.Render(cut(m.name, 16))
+	}
+	right := hot("1", name)
+	if w >= 54 {
+		state := muted.Render("○ WebDAV 未启动")
+		if m.server != nil {
+			state = aqua.Render("● WebDAV 运行中")
+			if w >= 72 {
+				state += muted.Render("  " + m.server.Addr)
+			}
+		}
+		right = join(hot("3", state), text(edge.Render("   │   ")), right)
 	}
 
 	var tabs line
@@ -100,27 +136,43 @@ func (m *model) header(w int) []line {
 		}
 		tabs = join(tabs, hot(key, style.Render(name)))
 	}
-	name := muted.Render("○ 未登录")
-	if m.client != nil {
-		name = aqua.Render("● ") + bold.Render(cut(m.name, 16))
+	player := blue.Render("选择播放器 ›")
+	if m.playerFile(m.player) != "" {
+		player = aqua.Render("▶ ") + blue.Render(playerNames[m.player]+" ›")
 	}
-	state := muted.Render("○ WebDAV 未启动")
-	if m.server != nil {
-		state = aqua.Render("● WebDAV 运行中")
-	}
-	right := hot("1", name)
-	if w >= 54 {
-		right = join(right, text("   "), hot("3", state))
-	}
-	if brand.width()+tabs.width()+right.width()+6 <= w {
-		return []line{{}, sides(join(brand, text("    "), tabs), right, w), rule(w)}
+	if tabs.width()+lipgloss.Width(player)+2 <= w {
+		tabs = sides(tabs, hot("4", player), w)
 	}
 	return []line{sides(brand, right, w), tabs, rule(w)}
 }
 
+func (m *model) showVideoCache() bool {
+	return m.server != nil && m.server.fs != nil && !m.options.DisablePrefetch && m.picker == nil && m.page != account
+}
+
+func (m *model) playbackStatus(w int) line {
+	if m.server == nil || m.picker != nil || m.page == account {
+		return rule(w)
+	}
+	s := m.server
+	stats := hot("3", muted.Render("中转  ")+aqua.Render(size(s.speed)+"/s"))
+	if w >= 76 {
+		stats = join(stats, hot("3", muted.Render(fmt.Sprintf("   活跃请求 %d", s.active.Load()))))
+	}
+	if !m.showVideoCache() {
+		return sides(stats, text(muted.Render("预取已关闭")), w)
+	}
+	cache := text(muted.Render("视频缓存  ") + bold.Render(size(s.fs.VideoCacheSize())))
+	clear := buttons(w, button{"b", "清除缓存"})
+	if stats.width()+cache.width()+clear.width()+6 <= w {
+		cache = join(stats, text(edge.Render("  │  ")), cache)
+	}
+	return sides(cache, clear, w)
+}
+
 func (m *model) footer(w int) []line {
 	out := []line{}
-	if m.job != nil {
+	if m.buffer != nil || m.job != nil {
 		out = append(out, m.progress(w))
 	}
 	hint := "点击按钮或按对应快捷键"
@@ -130,7 +182,10 @@ func (m *model) footer(w int) []line {
 		hint = "单击选中  ·  双击打开  ·  滚轮滚动"
 		nav = line{}
 	case m.page == files:
-		hint = "单击选中  ·  双击打开  ·  滚轮滚动"
+		hint = "↑↓ 选择   双击打开   / 筛选   v 仅视频"
+		if m.browser.videosOnly {
+			hint = "↑↓ 选择   双击播放   Esc 清除筛选"
+		}
 	case m.page == players:
 		hint = "点击播放器或用 ← → 切换"
 	case m.page == service:
@@ -139,12 +194,11 @@ func (m *model) footer(w int) []line {
 	if w-nav.width() < lipgloss.Width(hint)+2 {
 		hint = "点击按钮操作"
 		if m.page == files {
-			hint = "单击选中  双击打开"
+			hint = "↑↓ 选择  双击打开"
 		}
 	}
 	msg := text(muted.Render(hint))
 	if m.notice != "" {
-		// Keep status messages out of the list so selecting a row never moves it.
 		nav = line{}
 		if m.picker == nil {
 			nav = hot("q", blue.Render("q")+muted.Render(" 退出"))
@@ -154,7 +208,7 @@ func (m *model) footer(w int) []line {
 			msg = text(warn.Render(cut("! "+m.notice, w-nav.width()-1)))
 		}
 	}
-	return append(out, rule(w), sides(msg, nav, w))
+	return append(out, m.playbackStatus(w), sides(msg, nav, w))
 }
 
 // Keep the action and its shortcut on a single, full-width click target.
@@ -245,14 +299,20 @@ func (m *model) serviceView(w, h int) []line {
 	}
 	title := "WebDAV  ·  只读中转"
 	if srv := m.server; srv != nil {
-		stats := fmt.Sprintf("请求 %d   %s/s   已发送 %s", srv.active.Load(), size(srv.speed), size(srv.bytes.Load()))
-		body := []line{{}, text(aqua.Render("● 运行中") + "   " + scope), {}, hot("c", bold.Render(srv.url("/"))),
-			text(muted.Render("用户名  ") + user), {}, text(blue.Render(stats)), {},
-			text(muted.Render("服务停止后可以修改连接设置。")), {},
-			buttons(cw, button{"enter", "连接播放器"}, button{"c", "复制地址"}, button{"s", "停止服务"}), {}}
+		status := sides(text(aqua.Render("● 运行中")), text(muted.Render(scope+"  ·  HTTP")), cw)
+		body := []line{{}, status, {},
+			hot("c", bold.Render(srv.url("/"))),
+			text(muted.Render("用户名    ") + user), {},
+			rule(cw),
+			sides(text(muted.Render("已发送")), text(blue.Render(size(srv.bytes.Load()))), cw),
+			sides(text(muted.Render("当前中转")), text(aqua.Render(size(srv.speed)+"/s")), cw),
+			{}, buttons(cw, button{"enter", "连接播放器"}, button{"c", "复制地址"}, button{"s", "停止服务"}), {}}
 		return place(panel(title, body, pw, h), w, h)
 	}
-	hint := muted.Render("跨设备访问时，切换到局域网地址。")
+	hint := muted.Render("仅此设备可访问。跨设备播放请切换到局域网。")
+	if cw < 46 {
+		hint = muted.Render("仅此设备可访问。")
+	}
 	if s.host > 0 {
 		hint = warn.Render("HTTP 未加密，仅限可信网络。请设置独立密码。")
 		if cw < 46 {
@@ -263,42 +323,66 @@ func (m *model) serviceView(w, h int) []line {
 	if port == "" {
 		port = "未设置"
 	}
+	actions := buttons(cw, button{"enter", "启动服务"})
 	body := []line{{}}
-	for _, row := range []line{
+	if m.playAfterStart != "" {
+		item, _ := m.browser.selected()
+		label := "▶ " + playerNames[m.player] + "  "
+		body = append(body, text(aqua.Render(label)+bold.Render(fileLabel(clean(item.FileName), cw-lipgloss.Width(label)))), line{})
+		actions = buttons(cw, button{"enter", "启动并播放"}, button{"esc", "返回"})
+	}
+	for i, row := range []line{
 		option("h", "监听范围", scope+"  "+s.hosts[s.host], cw),
 		option("t", "服务端口", port, cw),
 		option("u", "用户名", user, cw),
 		option("p", "密码", pass, cw),
 	} {
-		if h >= 15 && len(body) > 1 {
+		if h >= 16 && i > 0 {
 			body = append(body, line{})
 		}
 		body = append(body, row)
 	}
-	body = append(body, line{}, text(hint), line{}, buttons(cw, button{"enter", "启动服务"}), line{})
+	body = append(body, line{}, text(hint), line{}, actions, line{})
 	return place(panel(title, body, pw, h), w, h)
 }
 
 func (m *model) playerView(w, h int) []line {
 	pw := min(w, 74)
 	cw := pw - 4
+	body := []line{{}}
 	var tabs line
 	for _, id := range localPlayers {
 		style := soft
+		name, state := playerNames[id], "未找到"
+		if m.playerFile(id) != "" {
+			state = "● 已检测"
+			if m.playerPaths[id] != "" {
+				state = "● 已指定"
+			}
+		} else if m.scanning {
+			state = "检测中…"
+		}
 		if m.player == id {
 			style = badge
-		}
-		name := playerNames[id]
-		if m.playerFile(id) != "" {
-			name = "● " + name
-		}
-		if m.player == id {
 			name = "› " + name
+		} else if h >= 15 {
+			name = "  " + name
+		}
+		if h >= 15 {
+			row := fit(name, cw-2-lipgloss.Width(state)) + state
+			body = append(body, indexed("player", id, style.Render(" "+row+" ")))
+			continue
+		}
+		if m.playerFile(id) != "" {
+			name += " ●"
 		}
 		if tabs.text != "" {
 			tabs = join(tabs, text(" "))
 		}
 		tabs = join(tabs, indexed("player", id, style.Render(" "+name+" ")))
+	}
+	if tabs.text != "" {
+		body = append(body, tabs)
 	}
 	file := m.playerFile(m.player)
 	var status string
@@ -306,15 +390,20 @@ func (m *model) playerView(w, h int) []line {
 	case m.scanning:
 		status = blue.Render("正在检测本机播放器…")
 	case file == "":
-		status = warn.Render("未找到 " + playerNames[m.player] + "，可指定程序路径")
+		status = warn.Render("未找到程序，请检查安装位置")
 	default:
-		source := "已检测"
-		if m.playerPaths[m.player] != "" {
-			source = "已指定"
-		}
-		status = aqua.Render(source+"  ") + tail(clean(file), cw-8)
+		status = muted.Render(tail(clean(file), cw))
 	}
-	body := []line{{}, tabs, {}, text(status), buttons(cw, button{"r", "重新检测"}, button{"e", "指定路径"}), {}}
+	body = append(body, line{}, text(status), buttons(cw, button{"r", "重新检测"}, button{"e", "指定路径"}), line{})
+	if h >= 15 {
+		mode := "内存预读"
+		if m.options.DisablePrefetch {
+			mode = "预取已关闭"
+		} else if m.player == infuse {
+			mode = "滚动缓存"
+		}
+		body = append(body, rule(cw), sides(text(aqua.Render("WebDAV")), text(muted.Render(mode)), cw))
+	}
 	actions := []button{{"enter", "配置服务"}}
 	if m.server == nil {
 		body = append(body, text(muted.Render("WebDAV 未启动")))
@@ -330,8 +419,7 @@ func (m *model) playerView(w, h int) []line {
 		body = append(body, hot("c", blue.Render(m.server.url("/"))), text(muted.Render("主机 "+host+"   端口 "+port+"   路径 /")), text(muted.Render("用户名 "+user+"   协议 WebDAV (HTTP)")))
 		actions = []button{{"enter", "选择文件"}, {"c", "复制地址"}}
 	}
-	body = append(body, line{}, buttons(cw, actions...))
-	if h >= 16 && cw >= 52 {
+	if cw >= 52 && len(body)+7 <= h {
 		guide := []string{
 			"Alt+F12 打开远程连接，选择 WebDAV 并关闭 SSL。",
 			"在 Infuse 的「添加文件」中添加 WebDAV 共享。",
@@ -339,10 +427,7 @@ func (m *model) playerView(w, h int) []line {
 			"启用认证时，请在支持 WebDAV 登录的客户端中播放。",
 		}
 		body = append(body, line{}, text(muted.Render(guide[m.player])))
-		if m.player != infuse {
-			body = append(body, text(muted.Render("文件页按 p 播放，按 a 导入列表，按 m 导出 M3U8。")))
-		}
 	}
-	body = append(body, line{})
+	body = append(body, line{}, buttons(cw, actions...), line{})
 	return place(panel("本机播放器", body, pw, h), w, h)
 }

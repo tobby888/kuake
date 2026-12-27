@@ -17,6 +17,7 @@ type browser struct {
 	all, items  []quark.FileItem
 	cursor, top int
 	query       string
+	videosOnly  bool
 	loaded      bool
 	loading     *listing
 }
@@ -37,15 +38,38 @@ func (b *browser) dir() string {
 }
 
 func (b *browser) filter(q string) {
+	selected, _ := b.selected()
 	b.cursor, b.top, b.query = 0, 0, q
 	b.items = b.all
-	if q != "" {
+	if q != "" || b.videosOnly {
 		b.items = nil
 		lower := strings.ToLower(q)
-		for _, item := range b.all {
-			if strings.Contains(strings.ToLower(item.FileName), lower) {
-				b.items = append(b.items, item)
+		for i, item := range b.all {
+			if b.videosOnly && (item.IsDir() || !isVideo(item.FileName)) {
+				continue
 			}
+			if lower == "" || strings.Contains(strings.ToLower(item.FileName), lower) {
+				// Share an unbroken prefix (often the entire video folder).
+				// Cap its capacity so a gap forces append onto private storage.
+				if i == len(b.items) {
+					b.items = b.all[: i+1 : i+1]
+				} else {
+					b.items = append(b.items, item)
+				}
+			}
+		}
+	}
+	b.focus(selected.FID)
+}
+
+func (b *browser) focus(fid string) {
+	if fid == "" {
+		return
+	}
+	for i, item := range b.items {
+		if item.FID == fid {
+			b.cursor = i
+			return
 		}
 	}
 }
@@ -60,6 +84,7 @@ func (b *browser) selected() (quark.FileItem, bool) {
 type listing struct {
 	trail        []folder
 	query, focus string
+	videosOnly   bool
 	cancel       context.CancelFunc
 	create       string
 }
@@ -90,6 +115,7 @@ func (m *model) list(trail []folder, refresh bool, create string) tea.Cmd {
 	req := &listing{trail: trail, cancel: cancel, create: create}
 	if refresh && create == "" {
 		req.query = b.query
+		req.videosOnly = b.videosOnly
 		if item, ok := b.selected(); ok {
 			req.focus = item.FID
 		}
@@ -116,10 +142,44 @@ func (m *model) list(trail []folder, refresh bool, create string) tea.Cmd {
 			if a.IsDir() != b.IsDir() {
 				return a.IsDir()
 			}
-			return a.FileName < b.FileName
+			return nameLess(a.FileName, b.FileName)
 		})
 		return listMsg{request: req, items: items, err: err}
 	}
+}
+
+// Compare digit runs by magnitude so episode 2 precedes 10, even for
+// numbers longer than a machine word.
+func nameLess(a, b string) bool {
+	digits := func(s string) int {
+		i := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		return i
+	}
+	for len(a) > 0 && len(b) > 0 {
+		i, j := digits(a), digits(b)
+		if i > 0 && j > 0 {
+			x, y := strings.TrimLeft(a[:i], "0"), strings.TrimLeft(b[:j], "0")
+			if len(x) != len(y) {
+				return len(x) < len(y)
+			}
+			if x != y {
+				return x < y
+			}
+			if i != j {
+				return i < j
+			}
+			a, b = a[i:], b[j:]
+			continue
+		}
+		if a[0] != b[0] {
+			return a[0] < b[0]
+		}
+		a, b = a[1:], b[1:]
+	}
+	return len(a) < len(b)
 }
 
 func (m *model) handleList(v listMsg) {
@@ -133,16 +193,9 @@ func (m *model) handleList(v listMsg) {
 		m.say(reason(v.err), true)
 		return
 	}
-	b.all, b.trail, b.loaded = v.items, v.request.trail, true
+	*b = browser{all: v.items, trail: v.request.trail, loaded: true, videosOnly: v.request.videosOnly}
 	b.filter(v.request.query)
-	if v.request.focus != "" {
-		for i, item := range b.items {
-			if item.FID == v.request.focus {
-				b.cursor = i
-				break
-			}
-		}
-	}
+	b.focus(v.request.focus)
 	if v.request.create != "" {
 		m.say("已创建文件夹 "+v.request.create, false)
 	}
@@ -185,7 +238,8 @@ func (m *model) fileKey(key string) tea.Cmd {
 	item, ok := b.selected()
 	switch key {
 	case "esc", "backspace", "left":
-		if b.query != "" {
+		if b.query != "" || b.videosOnly {
+			b.videosOnly = false
 			b.filter("")
 			return nil
 		}
@@ -198,6 +252,10 @@ func (m *model) fileKey(key string) tea.Cmd {
 		return m.list(b.trail, true, "")
 	case "/":
 		return m.edit(search, b.query)
+	case "v":
+		m.say("", false)
+		b.videosOnly = !b.videosOnly
+		b.filter(b.query)
 	case "n":
 		return m.edit(mkdir, "")
 	case "u":
@@ -218,12 +276,25 @@ func (m *model) fileKey(key string) tea.Cmd {
 		if key == "right" {
 			return nil
 		}
-		if key == "enter" && !isMedia(item.FileName) {
-			return m.chooseLocal(false, item)
+		if key != "c" && !isMedia(item.FileName) {
+			if key == "enter" {
+				return m.chooseLocal(false, item)
+			}
+			m.say("请选择音频或视频文件", true)
+			return nil
 		}
 		if m.server == nil {
-			m.page = service
-			m.say("请先启动只读 WebDAV，然后回到文件页播放或复制地址", false)
+			switch {
+			case key == "c":
+				m.page = service
+				m.say("启动 WebDAV 后，在文件页按 c 复制地址", false)
+			case m.playerFile(m.player) == "":
+				m.page = players
+				m.say("请先选择可用播放器，或按 e 指定程序路径", true)
+			default:
+				m.page, m.playAfterStart = service, item.FID
+				m.say("", false)
+			}
 			return nil
 		}
 		name := path.Join(b.dir(), item.FileName)
@@ -234,11 +305,7 @@ func (m *model) fileKey(key string) tea.Cmd {
 		if key == "c" {
 			return copyURL(addr)
 		}
-		if !isMedia(item.FileName) {
-			m.say("请选择音频或视频文件", true)
-			return nil
-		}
-		return m.play(addr)
+		return m.play(item, addr)
 	case "m", "a":
 		return m.exportPlaylist(key == "a")
 	}

@@ -50,7 +50,8 @@ func TestPlayerLaunchAndImport(t *testing.T) {
 		t.Setenv(key, "do-not-inherit")
 	}
 	const mediaURL = "http://127.0.0.1:8888/movie%20night/1%20%232.mkv"
-	for _, key := range []string{"p", "a"} {
+	var imported string
+	for _, key := range []string{"p", "a", "a"} {
 		capture := filepath.Join(t.TempDir(), "arg")
 		t.Setenv("QUARKDAV_TEST_PLAYER_CAPTURE", capture)
 		drive(m, press(m, key))
@@ -78,7 +79,68 @@ func TestPlayerLaunchAndImport(t *testing.T) {
 			if err != nil || filepath.Ext(arg) != ".m3u8" || !strings.Contains(string(content), mediaURL) {
 				t.Fatalf("invalid playlist %q", arg)
 			}
+			if imported != "" && arg != imported {
+				t.Fatal("repeated import created another copy")
+			}
+			imported = arg
 		}
+	}
+	drive(m, press(m, "m"))
+	exported, err := filepath.Glob(filepath.Join(filepath.Dir(m.session), "playlists", "*.m3u8"))
+	if err != nil || len(exported) != 1 || exported[0] == imported {
+		t.Fatalf("expected only the explicit export in playlists: %v, %v", exported, err)
+	}
+	queued := press(m, "a")
+	m.server.Close()
+	drive(m, queued)
+	if !m.failed {
+		t.Fatal("launched a playlist after service shutdown")
+	}
+	if _, err := os.Stat(imported); !os.IsNotExist(err) {
+		t.Fatalf("temporary playlist survived shutdown: %v", err)
+	}
+	if _, err := os.Stat(exported[0]); err != nil {
+		t.Fatalf("explicit export lost: %v", err)
+	}
+}
+
+func TestPlaylistLaunchFailure(t *testing.T) {
+	m, _ := uiFixture(t)
+	dir := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, dir)
+	}
+	m.server = &server{Server: &http.Server{Addr: "127.0.0.1:8888"}}
+	m.player = vlc
+	m.playerPaths[vlc] = filepath.Join(dir, "missing")
+	m.browser.items = []quark.FileItem{{FileName: "movie.mkv"}}
+	drive(m, m.exportPlaylist(true))
+	if !m.failed {
+		t.Fatal("missing player not reported")
+	}
+	for _, path := range []string{dir, filepath.Join(filepath.Dir(m.session), "playlists")} {
+		if files, err := filepath.Glob(filepath.Join(path, "*.m3u8")); err != nil || len(files) != 0 {
+			t.Fatalf("failed import left files: %v, %v", files, err)
+		}
+	}
+}
+
+func TestPlaylistCleanupPreservesReplacement(t *testing.T) {
+	s := &server{Server: &http.Server{Addr: "127.0.0.1:8888"}}
+	p, err := writePlaylist(s, t.TempDir(), "/", []quark.FileItem{{FileName: "movie.mkv"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.playlists = map[string]playlist{"movie": p}
+	if err := os.Rename(p.name, p.name+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.name, []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if data, err := os.ReadFile(p.name); err != nil || string(data) != "other" {
+		t.Fatalf("unrelated file lost: %v, %q", err, data)
 	}
 }
 

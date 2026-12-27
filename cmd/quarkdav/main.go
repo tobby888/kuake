@@ -82,7 +82,7 @@ func printUsage() {
 
 func transferFlags(fs *flag.FlagSet) func() (quark.Options, error) {
 	size := fs.Int("segment-mib", 4, "下载分段大小，单位 MiB（1–32）")
-	disable := fs.Bool("no-prefetch", false, "关闭下载时的下一段预取")
+	disable := fs.Bool("no-prefetch", false, "关闭下载预取和 Infuse 滚动缓存")
 	return func() (quark.Options, error) {
 		if *size < 1 || *size > 32 {
 			return quark.Options{}, errors.New("--segment-mib 必须在 1 到 32 之间")
@@ -279,7 +279,7 @@ func runServe(args []string) error {
 	user := fs.String("user", "", "WebDAV Basic Auth 用户名（留空且仅监听回环地址时无需认证）")
 	password := fs.String("password", "", "WebDAV Basic Auth 密码（也支持环境变量 QUARKDAV_PASSWORD）")
 	readOnly := fs.Bool("read-only", false, "只读模式：拒绝上传、新建、改名、移动和删除")
-	tempDir := fs.String("temp-dir", "", "上传暂存目录（默认使用系统临时目录）")
+	tempDir := fs.String("temp-dir", "", "上传暂存和视频预缓存目录（默认使用系统临时目录）")
 	quiet := fs.Bool("quiet", false, "不输出 WebDAV 访问日志")
 	downloadMode := fs.String("download-mode", "relay", "relay=本机中转（默认）；redirect/302 仅限显式绑定局域网 IP 的兼容用途")
 	fs.Usage = func() {
@@ -364,6 +364,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer davFS.Close()
 	handler := dav.NewHandler(davFS, dav.ServerOptions{Username: *user, Password: *password, Logger: logger, DownloadMode: mode})
 	server := &http.Server{
 		Addr:              *addr,
