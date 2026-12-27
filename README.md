@@ -4,9 +4,24 @@
 
 > 这是基于客户端与网页端实际请求还原出的**非官方**实现，与夸克官方无关。夸克没有公开承诺这些私有接口的稳定性；接口变更时可能需要更新本项目的协议层。登录 Cookie 等同于账号凭证，请只保存在本机可信环境。
 
+## 独立原生扫码登录（不启动官方客户端）
+
+Windows 7.7.5.1119 的二维码登录已从 `quark.dll` 还原为进程内实现：
+
+- 默认 `login` / TUI 扫码直接向 `https://access-open.quark.cn/wsg_access` 发送原生 WSG 表单，取码、轮询、登录后 `getUserBasicInfo`/`getProfile`、`uid_wsg`、`kps_wg`、`sign_wg`、`__kuus`、`__uus` 均在 Go 内完成，**不要求安装、启动或加载官方客户端**。
+- **真实手机扫码已端到端通过**：默认命令在未新增任何官方 `quark.exe` 进程的情况下取得二维码、确认登录并保存真实 `__kuus`/`__uus` 与 `X-U-*` 材料；`whoami` 用独立进程验证会话有效。Drive 的 `14007`、`32009` 与下载 CDN 鉴权均已处理：真实会话递归列举 108 个目录、读取 350 个文件元数据，12 个文件范围下载 12/12 成功，`serve` WebDAV 列举与范围 GET 返回 207/206。详见 [原生登录逆向报告](docs/native-login-reverse.md)。
+- 需要回到旧的隔离官方桥时显式使用 `--qr-mode official`（TUI：`QUARKDAV_QR_MODE=official`）；旧公开 CAS 诊断链路为 `public`。原 `auto` 默认现在使用 `native`。
+
 ## 打开终端界面
 
 在 Windows 直接运行 [dist/quarkdav.exe](dist/quarkdav.exe)，也可在 PowerShell 执行 `.\dist\quarkdav.exe tui`。在 Apple Silicon Mac 可运行本次从源码构建的 [dist/quarkdav-darwin-arm64](dist/quarkdav-darwin-arm64)：`./dist/quarkdav-darwin-arm64 tui`。建议使用 Windows Terminal 或 macOS 终端，至少 80 列、24 行。源码用户可以运行 `go run ./cmd/quarkdav tui`。
+
+若在受限工作区/沙箱里运行 `dist\quarkdav.exe` 时提示“官方客户端登录桥启动失败”且错误含 `restricted directory`，这是运行环境不允许该位置的新 exe 启动官方客户端；把同一个 exe 复制到本机临时目录后运行副本即可：
+
+```powershell
+Copy-Item .\dist\quarkdav.exe "$env:TEMP\quarkdav.exe" -Force
+& "$env:TEMP\quarkdav.exe" tui
+```
 
 | 页面 | 常用操作 |
 | --- | --- |
@@ -42,8 +57,9 @@ TUI 的 WebDAV 始终为只读中转。局域网 HTTP 没有传输加密，只�
 
 ## 功能
 
-- **扫码登录**：终端二维码 + PNG 图片，每 2 秒轮询；等待确认、过期自动换码、取消、超时及失败阶段都有明确提示。macOS 正式扫码走隔离官方客户端的 native 登录桥，不把旧公开 CAS 返回的访客 Cookie 当登录；`--qr-mode public` / `QUARKDAV_QR_MODE=public` 可回退诊断。
-- **macOS 桌面身份**：Mac 上使用官方 macOS 7.7.5.841 同款的 `QuarkPC` / `QuarkCloudDrivePC` User-Agent、`qk_clouddrive` / `fr=mac` / `sys=darwin` 参数；native 桥取真实 `__trace_id__` 并按官方模板生成 `client_id=640` / `platform=mac` 二维码。Windows 与其他系统保留原协议。
+- **扫码登录**：终端二维码 + PNG 图片；`auto`/`native` 默认使用已还原的 Windows 7.7.5.1119 WSG 账号协议，每秒轮询，不启动官方客户端。等待、过期自动换码、取消、超时及失败阶段都有明确提示。旧公开 CAS 返回的访客 Cookie 不会当作登录态。`--qr-mode official` 保留隔离官方客户端桥（macOS 7.7.5.841 / Windows 7.7.5.1119），`--qr-mode public` 可回退旧 CAS 诊断。
+- **macOS 桌面身份**：Mac 上使用官方 macOS 7.7.5.841 同款的 `QuarkPC` / `QuarkCloudDrivePC` User-Agent、`qk_clouddrive` / `fr=mac` / `sys=darwin` 参数；选择 `official` 时取真实 `__trace_id__` 并生成 `client_id=640` / `platform=mac` 二维码。Linux 等未适配桌面桥的系统保留历史协议。
+- **Windows 桌面身份**：Windows 默认使用官方 7.7.5.1119 主渲染器捕获的 `Chrome/144.0.0.0 ... QuarkPC/7.7.5.1119 quark-cloud-drive/2.5.40`（无 Channel 后缀）、`pr=ucpro` / `fr=win` / `sys=win32` / `ve=7.7.5.1119`、完整 `uc_param_str` 和设备厂商名，二维码为 `8_iWD15` / `client_id=533` / `platform=win`。独立 WSG 登录已由真实手机扫码完成，文件列表、递归枚举与范围下载已实测通过；下载 CDN 对原生会话只发送刷新的 `__kuus`，Drive 的 `ut` 使用可发现的已注册设备 UTDID。旧 `Channel/pckk_other_ch` + `fr=pc` + `client_id=532` 仍可通过 `PlatformWindows`（Go 调用方）或公开回退保留。
 - **Cookie 导入**：`login --cookie` 或环境变量 `QUARK_COOKIE`，适合已经有浏览器登录态的场景。
 - **会话持久化**：默认保存到用户配置目录的 `quarkdav/session.json`，原子写入；服务运行中 Cookie 发生轮换时自动回写。
 - **WebDAV**：`PROPFIND`、`GET`、`HEAD`、`Range`、`MKCOL`、`PUT`（新建与同名覆盖）、`DELETE`、`MOVE`、`COPY`、`LOCK`/`UNLOCK`、`OPTIONS`。
@@ -65,7 +81,7 @@ go vet ./...
 go build -trimpath -ldflags "-s -w" -o dist\quarkdav.exe ./cmd/quarkdav
 ```
 
-已构建的 Windows 程序位于 [dist/quarkdav.exe](dist/quarkdav.exe)。
+已重新构建的 Windows 程序位于 [dist/quarkdav.exe](dist/quarkdav.exe)（13,325,824 字节，SHA-256 `38acb30a62a16b31c6c897baa5e634a9d92d3f481a41563ce6e1c464474c67e4`）。
 
 macOS（Apple Silicon）：
 
@@ -76,7 +92,7 @@ go vet ./...
 go build -trimpath -ldflags "-s -w" -o dist/quarkdav-darwin-arm64 ./cmd/quarkdav
 ```
 
-本次已构建的 Apple Silicon 程序位于 [dist/quarkdav-darwin-arm64](dist/quarkdav-darwin-arm64)。Intel Mac 可在源码目录用 `GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/quarkdav-darwin-amd64 ./cmd/quarkdav` 交叉构建；该产物未在本机实机测试。`dist/` 是本地构建输出、被 `.gitignore` 忽略。
+本次已在 Windows 工作机交叉编译 Apple Silicon 程序 [dist/quarkdav-darwin-arm64](dist/quarkdav-darwin-arm64) 与 Intel 程序 [dist/quarkdav-darwin-amd64](dist/quarkdav-darwin-amd64)，均未在 Mac 实机运行；macOS 7.7.5.841 的上一轮实机验证记录见交接文档。`dist/` 是本地构建输出、被 `.gitignore` 忽略。
 
 ## 命令行快速开始
 
@@ -284,12 +300,15 @@ go vet ./...
 - HTTP WebDAV 集成：Basic Auth、PROPFIND、GET/HEAD/Range、下载链接被拒（23018 → 403 带官方提示）、CDN 首字节前失败（→ 502 而非 206 0 字节）、错误日志与访问日志状态一致、MKCOL、PUT 新建/覆盖/空文件、上游失败 502 与恢复、截断 PUT 不发布、MOVE/COPY/DELETE、LOCK/UNLOCK、只读拒绝。
 - 下载交付模式：CLI 模式解析、302 响应（GET/HEAD/Range、缓存链接复用、不访问 CDN、日志不泄露签名 URL）、跟随 302 后带 Cookie 直连 CDN、未认证请求不取链、目录/空文件/缺失路径保持原语义、取链失败的状态映射、`relay` 模式仍由服务器转发正文。
 
-**验证范围** 传输、WebDAV 和两套公开登录 profile 的完整跳转流程使用本地模拟网盘、CDN、OSS 与 CAS 验证；未在真实账号或播放器设备上测量吞吐与兼容性。macOS 适配另外实测了真实公开 CAS 的取码/等待、无凭证 Drive 的预期 401，以及隔离官方 native 桥的取码、高层 QR 登录入口待确认状态、断线重连和清理。用户真实手机实测公开 CAS 能确认但换票后 Drive 返回 HTTP 401 / 31001；native 桥随后走通手机确认、读取现代 Cookie 并进入 Go Drive 校验。第六轮误把主进程专用的 `guid` 头加到渲染器式请求，第八轮真机得到具体 `HTTP 403 / 14007 [parms forbid]` 后已对照渲染器代码撤回该头，并按当前官方 `sortableList()` 补齐列表查询参数。第八轮撤回 `guid` 并补全官方排序参数后，第九轮真机完成确认并下发 Cookie，先遇到本机 TCP `EADDRNOTAVAIL`（已先关闭官方临时实例并加入幂等 GET 有界退避），随后得到真实 `HTTP 403 / 14007 [parms forbid]`。第十轮用隔离官方 guest 的 CDP 网络事件捕获实际线上请求：UA 不带 Channel 后缀、含 Chromium client hints/Fetch Metadata/Accept-Language、不发 Origin/Referer、Cookie 仅域匹配的 `__kuus`/`__uus`，并保留 axios 原始 `_sort` 分隔符；Go 已逐项对齐，并增加登录时渲染器 XHR A/B 诊断。第十轮真机显示官方渲染器 XHR 已回 HTTP 200，而 Go 仍 403 / 14007，且捕获到 Go 仍缺少的两个 Chromium 自动头 `accept-encoding` 与 `priority`。第十一轮已补齐并支持 gzip/deflate/zstd 响应解码（Brotli 时 GET 有界回退），同时把登录时官方 XHR 探针改为按 native 解密后报告真实业务码/响应类别。第十一轮真机诊断给出 `rendererCompare[goenc=http200/len=10502/enc=none/ct=json/ce=gzip/code=0 ... axraw=... code=0 ...]`：官方 Chromium 请求在相同 Cookie/X-U/查询参数下已确认业务 `code=0`，Go 仍 403/14007，剩余差异锁定为 TLS/HTTP2 传输指纹。第十二轮默认 macOS 生产第一方 HTTPS 请求改走 Chromium 指纹传输（Chrome_131 近似官方 Chrome 130，匹配头顺序与 HTTP/2 设置），非生产/自定义 Transport 回退 Go。第十二轮股票 Chrome_131 profile 真机仍 403/14007；第十三轮用回环 CONNECT 代理抓取官方 Electron 的 ClientHello，发现其扩展集合与股票 Chrome_131 不同（无 certificate compression/ML-KEM，ALPN 顺序 http/1.1→h2），已重建自定义 Electron Chrome130 profile，并捕获成功官方探针的真实 Cookie/X-U/UA 安全采用。第十三轮真机 `compare[ck=match xu=diff ua=match]` 证明头值均已对齐，继续抓官方 HTTP/2 帧发现其 HEADERS priority 为 Exclusive=true/StreamDep=0/Weight=219，而 tls-client 默认 255；第十四轮已显式匹配 HEADERS priority Weight=219，并强制每个 API 请求使用新连接的首流以固定该指纹，同时在探针前清缓存。第十四轮真机仍失败；第十五轮 HPACK 解码官方 HTTP/2 HEADERS 后发现 Chromium 请求头序并非字母序（GET 为 sec-ch-ua-platform→user-agent→accept→sec-ch-ua→…→accept-encoding→accept-language→cookie→priority，POST 另在固定位置插入 content-length/content-type），已按抓包精确重排。第十五轮仍 14007；第十六轮探针强制禁用缓存/Service Worker，只信任 `cache=none` 的真实 code=0，并在采用捕获 X-U 仍失败时回退原始 native `getUserInfo` 三字段重试。第十六轮真机仍失败（cache=none、原始头回退也 14007）。第十七轮改为严格遵守官方客户端逻辑：macOS 生产第一方 JSON API（含 Go `ValidateSession`）直接由官方 Electron 渲染器通过 XHR 执行；扫码确认后保留已登录隔离实例作为 Client 的浏览器 transport，保存会话则在后台懒启动临时官方实例并注入 Cookie/X-U。Go 仍负责查询构造、响应解析与列表结构校验，但线上请求由官方 Chromium 发出。**第十七轮修正后的真实账号登录仍待复测**，详见 [macOS 逆向与适配](docs/macos-adaptation.md)。旧版的实际账号下载验证记录见 [协议说明](docs/protocol.md)。
+**验证范围** 传输、WebDAV 和公开登录 profile 的完整跳转流程使用本地模拟网盘、CDN、OSS 与 CAS 验证；未在真实账号或播放器设备上测量吞吐与兼容性。macOS 适配另外实测了真实公开 CAS 的取码/等待、无凭证 Drive 的预期 401，以及隔离官方 native 桥的取码、高层 QR 登录入口待确认状态、断线重连和清理。用户真实手机实测公开 CAS 能确认但换票后 Drive 返回 HTTP 401 / 31001；native 桥随后走通手机确认、读取现代 Cookie 并进入 Go Drive 校验。第六轮误把主进程专用的 `guid` 头加到渲染器式请求，第八轮真机得到具体 `HTTP 403 / 14007 [parms forbid]` 后已对照渲染器代码撤回该头，并按当前官方 `sortableList()` 补齐列表查询参数。第八轮撤回 `guid` 并补全官方排序参数后，第九轮真机完成确认并下发 Cookie，先遇到本机 TCP `EADDRNOTAVAIL`（已先关闭官方临时实例并加入幂等 GET 有界退避），随后得到真实 `HTTP 403 / 14007 [parms forbid]`。第十轮用隔离官方 guest 的 CDP 网络事件捕获实际线上请求：UA 不带 Channel 后缀、含 Chromium client hints/Fetch Metadata/Accept-Language、不发 Origin/Referer、Cookie 仅域匹配的 `__kuus`/`__uus`，并保留 axios 原始 `_sort` 分隔符；Go 已逐项对齐，并增加登录时渲染器 XHR A/B 诊断。第十轮真机显示官方渲染器 XHR 已回 HTTP 200，而 Go 仍 403 / 14007，且捕获到 Go 仍缺少的两个 Chromium 自动头 `accept-encoding` 与 `priority`。第十一轮已补齐并支持 gzip/deflate/zstd 响应解码（Brotli 时 GET 有界回退），同时把登录时官方 XHR 探针改为按 native 解密后报告真实业务码/响应类别。第十一轮真机诊断给出 `rendererCompare[goenc=http200/len=10502/enc=none/ct=json/ce=gzip/code=0 ... axraw=... code=0 ...]`：官方 Chromium 请求在相同 Cookie/X-U/查询参数下已确认业务 `code=0`，Go 仍 403/14007，剩余差异锁定为 TLS/HTTP2 传输指纹。第十二轮默认 macOS 生产第一方 HTTPS 请求改走 Chromium 指纹传输（Chrome_131 近似官方 Chrome 130，匹配头顺序与 HTTP/2 设置），非生产/自定义 Transport 回退 Go。第十二轮股票 Chrome_131 profile 真机仍 403/14007；第十三轮用回环 CONNECT 代理抓取官方 Electron 的 ClientHello，发现其扩展集合与股票 Chrome_131 不同（无 certificate compression/ML-KEM，ALPN 顺序 http/1.1→h2），已重建自定义 Electron Chrome130 profile，并捕获成功官方探针的真实 Cookie/X-U/UA 安全采用。第十三轮真机 `compare[ck=match xu=diff ua=match]` 证明头值均已对齐，继续抓官方 HTTP/2 帧发现其 HEADERS priority 为 Exclusive=true/StreamDep=0/Weight=219，而 tls-client 默认 255；第十四轮已显式匹配 HEADERS priority Weight=219，并强制每个 API 请求使用新连接的首流以固定该指纹，同时在探针前清缓存。第十四轮真机仍失败；第十五轮 HPACK 解码官方 HTTP/2 HEADERS 后发现 Chromium 请求头序并非字母序（GET 为 sec-ch-ua-platform→user-agent→accept→sec-ch-ua→…→accept-encoding→accept-language→cookie→priority，POST 另在固定位置插入 content-length/content-type），已按抓包精确重排。第十五轮仍 14007；第十六轮探针强制禁用缓存/Service Worker，只信任 `cache=none` 的真实 code=0，并在采用捕获 X-U 仍失败时回退原始 native `getUserInfo` 三字段重试。第十六轮真机仍失败（cache=none、原始头回退也 14007）。第十七轮改为严格遵守官方客户端逻辑：macOS 生产第一方 JSON API（含 Go `ValidateSession`）直接由官方 Electron 渲染器通过 XHR 执行；扫码确认后保留已登录隔离实例作为 Client 的浏览器 transport，保存会话则在后台懒启动临时官方实例并注入 Cookie/X-U。Go 仍负责查询构造、响应解析与列表结构校验，但线上请求由官方 Chromium 发出。**第十七轮修正后的真实账号登录仍待复测**，详见 [macOS 逆向与适配](docs/macos-adaptation.md)。旧版的实际账号下载验证记录见 [协议说明](docs/protocol.md)。
+
+**Windows 7.7.5.1119 的历史官方桥阶段验证**：用全新临时 profile 启动本机官方客户端，仅做隔离 guest 探测；已确认 `chrome.account` 取码/QR 登录待确认（55401）/访客 `getUserInfo`、`quantum.wsg` 与 `chrome.quarkBizPrivate.encryptOrDecrypt` 往返、clouddrive 主渲染器 guest sort XHR 返回 `HTTP 401 / code:31001`，并验证 Go 共享桥的取码、断线重连、clouddrive 渲染器目标选择和在 Windows 上清理进程树/临时目录。该阶段仅作历史对照；Windows 默认路径此后已改为纯 Go 独立 native 登录，真实扫码、Drive 列举/下载和 WebDAV 验证见 [原生登录逆向记录](docs/native-login-reverse.md)。
 
 ## 已知限制
 
 - 夸克私有接口可能变化；若列表/上传字段变化，请按 [docs/protocol.md](docs/protocol.md) 更新 SDK 并运行测试。
-- macOS 扫码的 native 层由隔离启动的本机官方客户端完成，Go 不包含 WSG 签名/载荷加密算法；因此默认 macOS 扫码依赖本机 `/Applications/QuarkCloudDrive.app`。旧公开 CAS 只能作回退诊断，实测确认后仍被 Drive 401 / 31001 拒绝。当前版本按官方主进程 User 类验收 native `uId`/`uid_wsg`、`__kuus`/`__uus` Cookie，并只附带官方渲染器请求拦截规则注入的 `X-U-KPS-WG`、`X-U-SIGN-WG`、`X-U-VCODE` 三个头（不发送主进程直连专用的 `guid`）；列表及登录校验使用当前渲染器 `sortableList()` 的完整查询参数，并复现线上捕获的渲染器浏览器信封：无 Channel 后缀 UA、`sec-ch-ua*`、`sec-fetch-*`、`Accept-Language`，不发 Origin/Referer，仅发送域匹配的 `__kuus`/`__uus` Cookie，`_sort` 保留原始 `:`/`,`，并补发官方 XHR 的 `Accept-Encoding: gzip, deflate, br, zstd` 与 `Priority: u=1, i`；响应按 Content-Encoding 解压，LoginError 的探针仅保留固定标签与数值业务码。账号材料保存在权限 `0600` 的会话文件中，可能过期，失效后需重新扫码。Go 始终以真实 Drive 列表成功为唯一接受标准；生产 macOS 第一方 HTTPS 请求另经 Chromium TLS/HTTP2 指纹传输（tls-client Chrome_131 近似 Chrome 130），普通测试和自定义 Transport 仍走 Go。
+- macOS 扫码的 native 层由隔离启动的本机官方客户端完成，Go 不包含 WSG 签名/载荷加密算法；因此默认 macOS 扫码依赖本机 `/Applications/QuarkCloudDrive.app`。旧公开 CAS 只能作回退诊断，实测确认后仍被 Drive 401 / 31001 拒绝。当前版本按官方主进程 User 类验收 native `uId`/`uid_wsg`、`__kuus`/`__uus` Cookie，并只附带官方渲染器请求拦截规则注入的 `X-U-KPS-WG`、`X-U-SIGN-WG`、`X-U-VCODE` 三个头（不发送主进程直连专用的 `guid`）；列表及登录校验使用当前渲染器 `sortableList()` 的完整查询参数，并复现线上捕获的渲染器浏览器信封：无 Channel 后缀 UA、`sec-ch-ua*`、`sec-fetch-*`、`Accept-Language`，不发 Origin/Referer，仅发送域匹配的 `__kuus`/`__uus` Cookie，`_sort` 保留原始 `:`/`,`，并补发官方 XHR 的 `Accept-Encoding: gzip, deflate, br, zstd` 与 `Priority: u=1, i`；响应按 Content-Encoding 解压，LoginError 的探针仅保留固定标签与数值业务码。账号材料保存在类 Unix 权限 `0600`（Windows 依赖用户目录 ACL）的会话文件中，可能过期，失效后需重新扫码。Go 始终以真实 Drive 列表成功为唯一接受标准；生产 macOS 第一方 HTTPS 请求在无桥时另经 Chromium TLS/HTTP2 指纹传输（tls-client Chrome_131 近似 Chrome 130），普通测试和自定义 Transport 仍走 Go。
+- Windows 的 native 层同样由隔离启动的本机官方 Windows 客户端完成，当前默认 Windows 桌面 profile 依赖本机官方客户端（7.7.5.1119 已适配；通过卸载注册表定位最高完整版本目录，可设 `QUARKDAV_OFFICIAL_QUARK_EXE` 覆盖）。Windows guest 已验证 native 取码/待确认、WSG 基础接口、clouddrive 主渲染器选择与清理；**真实手机确认后的会话、目录和传输尚未复测**。Windows 无桥时 TLS 回退仅为近似（tls-client Chrome_133；官方为 Chromium 144），不应和已挂官方渲染器的生产路径混为一谈。
 - 下载的桌面 UA 后缀、`support_error_code` 与 CDN 校验规则来自官方客户端 7.7.5.1119；若夸克升级客户端或调整灰度策略，需要以新版本重新核对。用普通浏览器 UA 或自行去掉后缀会导致大文件下载被拒（23018）。
 - 302 重定向模式依赖客户端自行携带夸克 Cookie 访问 CDN；普通 WebDAV 客户端若无法做到，请使用默认的 `relay` 模式。302 模式下服务端无法观察 CDN 的提前拒绝，链接刷新依赖 `auth_key`/`Expires` 的提前 1800 秒判断。
 - `DownloadReader` 支持一次传输内的短读恢复，未保存跨进程的断点记录。若 CDN 忽略 Range，起点超过 4 MiB 的跳转会返回错误，以免从头下载数 GiB。

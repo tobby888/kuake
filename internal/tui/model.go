@@ -190,6 +190,12 @@ func reason(err error) string {
 			}
 			return "手机已确认，但服务没有下发登录 Cookie"
 		case quark.LoginStageOfficialBridge:
+			if login.Err != nil {
+				if strings.Contains(login.Err.Error(), "running from a restricted directory") {
+					return "官方客户端登录桥启动失败：请把 quarkdav.exe 复制到 %TEMP% 后运行副本（" + trimNotice(login.Err.Error(), 120) + "）"
+				}
+				return "官方客户端登录桥不可用或启动失败（" + trimNotice(login.Err.Error(), 160) + "）"
+			}
 			return "官方客户端登录桥不可用或启动失败"
 		}
 	}

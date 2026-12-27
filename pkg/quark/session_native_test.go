@@ -3,6 +3,7 @@ package quark
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -22,7 +23,11 @@ func TestSessionPersistsNativeAuthWithPrivatePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows does not expose POSIX mode bits through os.Stat: files read back
+	// as 0666 and Chmod only toggles the read-only attribute. The 0600 mode is
+	// enforced and asserted on Unix; Windows relies on the per-user profile
+	// directory ACL inherited by the temporary file.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("session mode = %o, want 600", info.Mode().Perm())
 	}
 	loaded, err := LoadSession(path)

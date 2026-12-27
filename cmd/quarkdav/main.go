@@ -145,16 +145,19 @@ func runLogin(args []string) error {
 	if defaultQRMode == "" {
 		defaultQRMode = "auto"
 	}
-	qrMode := fs.String("qr-mode", defaultQRMode, "扫码登录实现：auto 优先官方客户端原生桥，public 强制公开 CAS")
+	qrMode := fs.String("qr-mode", defaultQRMode, "扫码登录实现：auto/native 独立 WSG 协议（不启动客户端），official 官方客户端桥，public 旧公开 CAS")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "用法: quarkdav login [--session PATH] [--cookie RAW] [--timeout 5m] [--qr-out PATH] [--qr-mode auto|public]")
+		fmt.Fprintln(fs.Output(), "用法: quarkdav login [--session PATH] [--cookie RAW] [--timeout 5m] [--qr-out PATH] [--qr-mode auto|native|official|public]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *qrMode != "auto" && *qrMode != "public" {
-		return fmt.Errorf("不支持的 --qr-mode %q（可选 auto 或 public）", *qrMode)
+	*qrMode = strings.ToLower(strings.TrimSpace(*qrMode))
+	switch *qrMode {
+	case "auto", "native", "official", "public":
+	default:
+		return fmt.Errorf("不支持的 --qr-mode %q（可选 auto、native、official 或 public）", *qrMode)
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("login 不接受位置参数: %v", fs.Args())
@@ -230,10 +233,18 @@ func runLogin(args []string) error {
 	}
 	var account quark.AccountInfo
 	var err error
-	if *qrMode != "public" && quark.OfficialLoginAvailable() && client.UsesDefaultEndpoints() {
+	switch *qrMode {
+	case "official":
+		if !quark.OfficialLoginAvailable() {
+			return quark.ErrOfficialLoginUnavailable
+		}
 		account, err = client.LoginWithOfficialQR(ctx, hooks)
-	} else {
+	case "public":
 		account, err = client.LoginWithQR(ctx, hooks)
+	default:
+		// auto/native use the recovered WSG account protocol directly and do
+		// not launch or load any official desktop binary.
+		account, err = client.LoginWithNativeQR(ctx, hooks)
 	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -438,8 +449,15 @@ func runWhoAmI(args []string) error {
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	if err := client.ValidateSession(ctx); err != nil {
-		return fmt.Errorf("登录会话已失效: %w\n请重新运行: quarkdav login", err)
+	var validateErr error
+	independent := nativeAuth != nil && nativeAuth.Independent
+	if independent {
+		validateErr = client.ValidateNativeSession(ctx)
+	} else {
+		validateErr = client.ValidateSession(ctx)
+	}
+	if validateErr != nil {
+		return fmt.Errorf("登录会话已失效: %w\n请重新运行: quarkdav login", validateErr)
 	}
 	account, accErr := client.AccountInfo(ctx)
 	if accErr == nil && account.Nickname != "" {
@@ -447,6 +465,8 @@ func runWhoAmI(args []string) error {
 	}
 	if nickname == "" {
 		fmt.Println("登录会话有效（夸克账号资料接口没有返回昵称）")
+	} else if independent {
+		fmt.Printf("独立原生登录会话有效，账号：%s\n", nickname)
 	} else {
 		fmt.Printf("登录会话有效，账号：%s\n", nickname)
 	}

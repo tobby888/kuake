@@ -116,14 +116,28 @@ func (m *model) beginLogin(kind loginKind, raw string) tea.Cmd {
 			}
 			var acc quark.AccountInfo
 			var err error
-			// Production macOS uses the installed official client as an
-			// isolated native signing/account bridge. Custom gateways and unit
-			// test fixtures remain on the public CAS protocol.
-			preferOfficial := strings.TrimSpace(os.Getenv("QUARKDAV_QR_MODE")) != "public"
-			if preferOfficial && quark.OfficialLoginAvailable() && opts.AuthBaseURL == "" && opts.PanBaseURL == "" && opts.DriveBaseURL == "" {
-				acc, err = c.LoginWithOfficialQR(loginCtx, hooks)
-			} else {
+			// Production defaults to the recovered native WSG account protocol
+			// and never launches the installed client. Custom gateways and
+			// unit fixtures stay on public CAS; official bridge is opt-in.
+			mode := strings.ToLower(strings.TrimSpace(os.Getenv("QUARKDAV_QR_MODE")))
+			useDefaultHosts := opts.AuthBaseURL == "" && opts.PanBaseURL == "" && opts.DriveBaseURL == "" && opts.NativeAccountBaseURL == ""
+			switch mode {
+			case "native":
+				acc, err = c.LoginWithNativeQR(loginCtx, hooks)
+			case "official":
+				if !quark.OfficialLoginAvailable() {
+					err = quark.ErrOfficialLoginUnavailable
+				} else {
+					acc, err = c.LoginWithOfficialQR(loginCtx, hooks)
+				}
+			case "public":
 				acc, err = c.LoginWithQR(loginCtx, hooks)
+			default:
+				if useDefaultHosts {
+					acc, err = c.LoginWithNativeQR(loginCtx, hooks)
+				} else {
+					acc, err = c.LoginWithQR(loginCtx, hooks)
+				}
 			}
 			result.err, result.name = err, acc.Nickname
 		} else if store.Header() == "" {

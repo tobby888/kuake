@@ -41,6 +41,8 @@ type QRLogin struct {
 	URL       string
 	requestID string
 	token     string
+	traceID   string
+	native    bool
 }
 
 // QRPoll is the result of one poll. Ticket is only set when Status is
@@ -49,6 +51,8 @@ type QRPoll struct {
 	Status  QRStatus
 	Message string
 	ticket  string
+	// uidString is the native account id returned by cas.getServiceTicketByQrcodeToken.
+	uidString string
 	// statusCode is the numeric CAS status for an unrecognised failure. It is
 	// safe to surface for diagnostics; the ticket never is.
 	statusCode int64
@@ -91,9 +95,9 @@ const (
 	LoginStageAccount    LoginStage = "account_profile"
 	LoginStageValidation LoginStage = "session_validation"
 	LoginStageCookie     LoginStage = "session_cookie"
-	// LoginStageOfficialBridge is the isolated official macOS client used as
+	// LoginStageOfficialBridge is the isolated official desktop client used as
 	// the native signing/account bridge. It is never reported by the public
-	// CAS flow or on non-darwin systems.
+	// CAS flow or on hosts without an official bridge implementation.
 	LoginStageOfficialBridge LoginStage = "official_bridge"
 	// LoginStageNativeValidation means the official bridge confirmed login and
 	// exported its session cookies, but a subsequent plain Go Drive request
@@ -247,11 +251,11 @@ func (c *Client) StartQRLogin(ctx context.Context) (*QRLogin, error) {
 		qrParams.Set("ssb", "weblogin")
 		qrParams.Set("uc_biz_str", qrBizString)
 	} else {
-		// The official macOS renderer obtains client_id=640, the scan URL and
-		// tid=<trace id> from its native account bridge, then adds platform.
-		// The public CAS endpoint returns the same token without a native
-		// __trace_id__. In that case use a local 16-hex correlation id so the
-		// QR has the same shape; an official response's trace id wins.
+		// The official desktop renderer obtains its platform's client_id, scan
+		// URL and tid=<trace id> from its native account bridge, then adds
+		// platform. The public CAS endpoint returns the same token without a
+		// native __trace_id__. In that case use a local 16-hex correlation id
+		// so the QR has the same shape; an official response's trace id wins.
 		traceID := strings.TrimSpace(parsed.Data.TraceID)
 		if traceID == "" {
 			traceID = strings.TrimSpace(parsed.Data.Members.TraceID)
@@ -445,9 +449,9 @@ func (c *Client) followLoginGET(ctx context.Context, startURL string) ([]byte, e
 			return nil, err
 		}
 		if c.profile.rendererHeaders {
-			// AccountInfo on a native macOS session is a first-party XHR just
-			// like Drive listing: same Chromium envelope, no Origin/Referer,
-			// and the same account-bound WSG headers.
+			// AccountInfo on a native desktop session is a first-party XHR
+			// just like Drive listing: same Chromium envelope, no
+			// Origin/Referer, and the same account-bound WSG headers.
 			c.setAPIHeaders(req, false)
 		} else {
 			req.Header.Set("User-Agent", c.opts.UserAgent)

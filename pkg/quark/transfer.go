@@ -334,7 +334,18 @@ func (c *Client) dataHeaders(req *http.Request, withCookies bool) {
 	}
 	req.Header.Set("Cache-Control", downloadNoStoreCacheControl)
 	if withCookies {
-		if cookie := c.store.Header(); cookie != "" {
+		cookie := c.store.Header()
+		if c.nativeAuth.Independent {
+			// The download CDN callback accepts the native __kuus token but
+			// rejects the multi-cookie renderer jar: sending __uus/ctoken or
+			// the web fallback cookies alongside it yields "auth expired".
+			// Match the PC downloader and send only __kuus on native sessions.
+			cookie = ""
+			if kuus := c.store.Get("__kuus"); kuus != "" {
+				cookie = "__kuus=" + kuus
+			}
+		}
+		if cookie != "" {
 			req.Header.Set("Cookie", cookie)
 		}
 		// The official renderer adds these account-bound WSG headers to
@@ -478,6 +489,7 @@ func (c *Client) openDownloadRange(ctx context.Context, fid string, offset, size
 			if err != nil {
 				return nil, errors.New("invalid CDN download request")
 			}
+			c.refreshNativeCookies(time.Now())
 			withCookies := hostMayReceiveCookies(current.Hostname()) || (c.opts.AllowInsecure && isLoopbackHost(current.Hostname()))
 			c.dataHeaders(req, withCookies)
 			req.Header.Set("Accept", "*/*")

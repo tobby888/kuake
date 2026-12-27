@@ -20,11 +20,17 @@ import (
 type PlatformProfile string
 
 const (
-	// PlatformAuto uses the macOS desktop profile on darwin and the original
-	// Windows/ web profile everywhere else.
+	// PlatformAuto uses the macOS desktop profile on darwin, the Windows
+	// 7.7.5.1119 desktop profile on windows, and the original legacy profile
+	// everywhere else.
 	PlatformAuto PlatformProfile = ""
-	// PlatformWindows selects the original Windows/ web protocol.
+	// PlatformWindows selects the original Windows/web protocol. It is kept
+	// for legacy sessions, diagnostics, and protocol regression tests.
 	PlatformWindows PlatformProfile = "windows"
+	// PlatformWindowsDesktop selects the current Windows desktop Cloud Drive
+	// protocol observed from the installed official 7.7.5.1119 client: renderer
+	// UA/hints, ucpro/win/win32 parameters and the 8_iWD15 / client_id=533 QR.
+	PlatformWindowsDesktop PlatformProfile = "windows-desktop"
 	// PlatformDarwin selects the native macOS desktop protocol. It is also
 	// useful in tests on other hosts; DeviceModel overrides hardware detection.
 	PlatformDarwin PlatformProfile = "darwin"
@@ -32,25 +38,36 @@ const (
 	// macOSDesktopVersion is the QuarkCloudDrive build installed at
 	// /Applications/QuarkCloudDrive.app during the protocol inspection.
 	macOSDesktopVersion = "7.7.5.841"
-	// macOSUCorParamString is the full public-parameter set sent by the
-	// official macOS renderer. Unlike the legacy profile, it is not empty.
+	// macOSUCorParamString is the full public-parameter set sent by both the
+	// official macOS and Windows desktop renderers. The name is kept for
+	// compatibility with the original macOS adaptation tests.
 	macOSUCorParamString = "dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt"
 	// macOSChromeVersion is the Chromium version observed in the official
 	// macOS client (7.7.5.841). It intentionally differs from the historical
 	// Windows Chrome/144 User-Agent.
 	macOSChromeVersion = "130.0.0.0"
+	// Windows desktop constants captured from the official Windows
+	// 7.7.5.1119 main renderer in an isolated profile.
+	windowsDesktopVersion = "7.7.5.1119"
+	windowsChromeVersion  = "144.0.0.0"
 	// desktopQRScanURL is the current Cloud Drive desktop scan landing page.
 	// The legacy web flow used https://su.quark.cn/4_eMHBJ instead.
 	desktopQRScanURL  = "https://su.quark.cn/1_uNQL3"
 	desktopQRClientID = "640"
-	legacyQRScanURL   = "https://su.quark.cn/4_eMHBJ"
-	legacyQRClientID  = "532"
-	qrVersion         = "1.2"
-	qrBizString       = "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0"
+	// The installed Windows 7.7.5.1119 main renderer keeps LoginConfig's
+	// non-CloudDrive branch: scanUrl 8_iWD15, client_id 533, platform=win.
+	windowsDesktopQRScanURL  = "https://su.quark.cn/8_iWD15"
+	windowsDesktopQRClientID = "533"
+	legacyQRScanURL          = "https://su.quark.cn/4_eMHBJ"
+	legacyQRClientID         = "532"
+	qrVersion                = "1.2"
+	qrBizString              = "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0"
 )
 
-// DefaultWindowsUserAgent is an explicit name for the original Windows
-// default. DefaultUserAgent is kept as its backward-compatible alias.
+// DefaultWindowsUserAgent is an alias for the historical legacy Windows UA
+// (DefaultUserAgent). The current Windows desktop default is
+// DefaultWindowsDesktopUserAgent; PlatformWindows explicitly pins the legacy
+// identity.
 const DefaultWindowsUserAgent = DefaultUserAgent
 
 // DefaultMacUserAgent is the exact User-Agent observed on the wire for
@@ -63,6 +80,13 @@ const DefaultWindowsUserAgent = DefaultUserAgent
 // were not present on the requests captured through CDP
 // Network.requestWillBeSentExtraInfo. Options.UserAgent can override it.
 const DefaultMacUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + macOSChromeVersion + " Safari/537.36 QuarkPC/" + macOSDesktopVersion + " QuarkCloudDrivePC/" + macOSDesktopVersion + " quark-cloud-drive/2.5.40"
+
+// DefaultWindowsDesktopUserAgent is the exact renderer UA captured from the
+// installed Windows 7.7.5.1119 official client's clouddrive main target. It
+// uses Chrome/144.0.0.0 and no Channel suffix. DefaultUserAgent remains the
+// historical Channel/pckk_other_ch value used by the explicit legacy profile
+// and download compatibility tests.
+const DefaultWindowsDesktopUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + windowsChromeVersion + " Safari/537.36 QuarkPC/" + windowsDesktopVersion + " quark-cloud-drive/2.5.40"
 
 // Chromium client-hint and Fetch Metadata values observed on the official
 // macOS renderer's first-party API requests through CDP. They are not optional
@@ -77,6 +101,12 @@ const (
 	macSecFetchSite    = "same-site"
 	macSecFetchMode    = "cors"
 	macSecFetchDest    = "empty"
+	// Windows official 7.7.5.1119 (Chromium 144) captured values. The header
+	// names and Fetch Metadata values are shared with macOS; the client hint
+	// brand/version and platform differ.
+	winSecCHUA         = `"Not(A:Brand";v="8", "Chromium";v="144"`
+	winSecCHUAMobile   = "?0"
+	winSecCHUAPlatform = `"Windows"`
 	// Chromium's desktop XHR also sends its HTTP/2 priority and full
 	// Accept-Encoding. CDP requestWillBeSentExtraInfo captured both; they
 	// were the last two header differences between Go and the accepted
@@ -96,9 +126,12 @@ type desktopProfile struct {
 	ucParams   string
 	deviceName string
 	// rendererHeaders selects the browser envelope captured on the wire from
-	// the official macOS renderer (client hints, Fetch Metadata, no
+	// the official desktop renderer (client hints, Fetch Metadata, no
 	// Origin/Referer). The historical Windows profile keeps its old headers.
 	rendererHeaders bool
+	// rendererPlatform distinguishes the macOS Chromium 130 envelope from the
+	// Windows Chromium 144 envelope ("darwin" or "windows").
+	rendererPlatform string
 	// axiosEncoding serializes query values the way the renderer's axios
 	// default paramsSerializer does (raw ':', ',', '$', '[', ']').
 	axiosEncoding bool
@@ -113,42 +146,75 @@ type desktopProfile struct {
 }
 
 func newDesktopProfile(selection PlatformProfile) desktopProfile {
-	useMac := false
 	switch selection {
 	case PlatformDarwin:
-		useMac = true
+		return darwinDesktopProfile()
 	case PlatformWindows:
-		useMac = false
+		return legacyWindowsDesktopProfile()
+	case PlatformWindowsDesktop:
+		return windowsDesktopProfile()
 	default:
-		useMac = runtime.GOOS == "darwin"
-	}
-	if !useMac {
-		return desktopProfile{
-			userAgent:       DefaultUserAgent,
-			drivePR:         "ucpro",
-			driveFR:         "pc",
-			accountFR:       "pc",
-			accountPlatform: "pc",
-			qrClientID:      legacyQRClientID,
-			qrURL:           legacyQRScanURL,
-			qrLegacy:        true,
+		switch runtime.GOOS {
+		case "darwin":
+			return darwinDesktopProfile()
+		case "windows":
+			return windowsDesktopProfile()
+		default:
+			return legacyWindowsDesktopProfile()
 		}
 	}
+}
+
+func legacyWindowsDesktopProfile() desktopProfile {
 	return desktopProfile{
-		userAgent:       DefaultMacUserAgent,
-		drivePR:         "qk_clouddrive",
-		driveFR:         "mac",
-		driveSys:        "darwin",
-		clientVer:       macOSDesktopVersion,
-		ucParams:        macOSUCorParamString,
-		deviceName:      macDeviceModel(),
-		rendererHeaders: true,
-		axiosEncoding:   true,
-		accountFR:       "mac",
-		accountPlatform: "mac",
-		qrClientID:      desktopQRClientID,
-		qrURL:           desktopQRScanURL,
-		qrPlatform:      "mac",
+		userAgent:       DefaultUserAgent,
+		drivePR:         "ucpro",
+		driveFR:         "pc",
+		accountFR:       "pc",
+		accountPlatform: "pc",
+		qrClientID:      legacyQRClientID,
+		qrURL:           legacyQRScanURL,
+		qrLegacy:        true,
+	}
+}
+
+func darwinDesktopProfile() desktopProfile {
+	return desktopProfile{
+		userAgent:        DefaultMacUserAgent,
+		drivePR:          "qk_clouddrive",
+		driveFR:          "mac",
+		driveSys:         "darwin",
+		clientVer:        macOSDesktopVersion,
+		ucParams:         macOSUCorParamString,
+		deviceName:       macDeviceModel(),
+		rendererHeaders:  true,
+		rendererPlatform: "darwin",
+		axiosEncoding:    true,
+		accountFR:        "mac",
+		accountPlatform:  "mac",
+		qrClientID:       desktopQRClientID,
+		qrURL:            desktopQRScanURL,
+		qrPlatform:       "mac",
+	}
+}
+
+func windowsDesktopProfile() desktopProfile {
+	return desktopProfile{
+		userAgent:        DefaultWindowsDesktopUserAgent,
+		drivePR:          "ucpro",
+		driveFR:          "win",
+		driveSys:         "win32",
+		clientVer:        windowsDesktopVersion,
+		ucParams:         macOSUCorParamString,
+		deviceName:       windowsDeviceModel(),
+		rendererHeaders:  true,
+		rendererPlatform: "windows",
+		axiosEncoding:    true,
+		accountFR:        "win",
+		accountPlatform:  "win",
+		qrClientID:       windowsDesktopQRClientID,
+		qrURL:            windowsDesktopQRScanURL,
+		qrPlatform:       "win",
 	}
 }
 

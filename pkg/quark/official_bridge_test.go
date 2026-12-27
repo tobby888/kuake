@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin || windows
 
 package quark
 
@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +34,82 @@ func TestOfficialQRURLMatchesRendererTemplate(t *testing.T) {
 	if _, err := officialQRURL("", "trace"); err == nil {
 		t.Fatal("missing token accepted")
 	}
+}
+
+func TestOfficialWindowsQRURLMatchesRendererTemplate(t *testing.T) {
+	p := newDesktopProfile(PlatformWindowsDesktop)
+	got, err := officialQRURLFor(p, "test-token", "0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "https://su.quark.cn/8_iWD15?uc_param_str=&token=test-token&tid=0123456789abcdef&client_id=533&uc_biz_str=S%3Acustom%7COPT%3ASAREA%400%7COPT%3AIMMERSIVE%401%7COPT%3ABACK_BTN_STYLE%400&platform=win"
+	if got != want {
+		t.Fatalf("Windows official URL = %q, want %q", got, want)
+	}
+	if _, err := officialQRURLFor(desktopProfile{}, "test-token", "trace"); err == nil {
+		t.Fatal("unknown QR profile accepted")
+	}
+}
+
+func TestOfficialRendererTargetSelectionExcludesChildVoicePages(t *testing.T) {
+	good := []string{
+		"uccd://cloud.quark/clouddrive/renderer/index.html?name=main",
+		"uccd://cloud.quark/clouddrive/renderer/index.html?name=main#/list/all",
+	}
+	for _, raw := range good {
+		if !isOfficialCloudDriveRendererURL(raw) {
+			t.Errorf("cloud drive renderer %q was not selected", raw)
+		}
+	}
+	bad := []string{
+		"uccd://qwen.voice-agent/qwen-voice-agent/dist/renderer/index.html?surface=conversation",
+		"uccd://qwen.voice-agent/qwen-voice-agent/dist/renderer/index.html?surface=orb",
+		"chrome://new-tab-page/",
+		"",
+	}
+	for _, raw := range bad {
+		if isOfficialCloudDriveRendererURL(raw) {
+			t.Errorf("non-drive target %q was selected as the API renderer", raw)
+		}
+	}
+}
+
+func TestOfficialProfileDirectoryFallsBackToWritableBase(t *testing.T) {
+	root := t.TempDir()
+	blocker := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unwritable := filepath.Join(blocker, "child")
+	writable := t.TempDir()
+	dir, usedIndex, err := createOfficialProfileInBases([]string{unwritable, writable})
+	if err != nil {
+		t.Fatalf("fallback profile directory: %v", err)
+	}
+	if usedIndex != 1 {
+		t.Fatalf("used base index = %d, want 1", usedIndex)
+	}
+	defer os.RemoveAll(dir)
+	if filepath.Dir(dir) != writable {
+		t.Fatalf("fallback dir = %q, want under %q", dir, writable)
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("profile dir stat = %v, %v", info, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("profile mode = %o, want 700", info.Mode().Perm())
+	}
+	if _, _, err := createOfficialProfileInBases([]string{unwritable}); err == nil {
+		t.Fatal("no writable profile base unexpectedly succeeded")
+	}
+}
+
+func liveOfficialProfile() desktopProfile {
+	if runtime.GOOS == "windows" {
+		return newDesktopProfile(PlatformWindowsDesktop)
+	}
+	return newDesktopProfile(PlatformDarwin)
 }
 
 func TestClassifyNativePoll(t *testing.T) {
@@ -338,12 +416,13 @@ func TestLiveOfficialNativeBridge(t *testing.T) {
 	if issued.Code != 0 || len(token) < 16 || len(traceID) < 8 {
 		t.Fatalf("native token envelope: code=%d msg=%q tokenLen=%d traceLen=%d", issued.Code, issued.Msg, len(token), len(traceID))
 	}
-	qr, err := officialQRURL(token, traceID)
+	desktop := liveOfficialProfile()
+	qr, err := officialQRURLFor(desktop, token, traceID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(qr, "https://su.quark.cn/1_uNQL3?uc_param_str=&token=") || !strings.Contains(qr, "&platform=mac") {
-		t.Fatal("native token did not produce the official Mac QR shape")
+	if !strings.HasPrefix(qr, desktop.qrURL+"?uc_param_str=&token=") || !strings.Contains(qr, "&platform="+desktop.qrPlatform) {
+		t.Fatal("native token did not produce the official platform QR shape")
 	}
 	poll, err := b.pollQR(ctx, token)
 	if err != nil {
@@ -444,7 +523,7 @@ func TestLiveOfficialRendererHeaderProbe(t *testing.T) {
 	}
 
 	q := driveSortQuery(rootFID, 1, listPageSize, 1, "file_type:asc,updated_at:desc")
-	newDesktopProfile(PlatformDarwin).applyDriveDefaults(q)
+	liveOfficialProfile().applyDriveDefaults(q)
 	probeURL := DefaultDriveBase + "/1/clouddrive/file/sort?" + q.Encode()
 	// Schedule an XHR after Runtime.evaluate has replied. callOnce discards
 	// unrelated CDP events while waiting for its response id, so an immediate
@@ -631,6 +710,9 @@ func TestLiveOfficialRendererSortProbe(t *testing.T) {
 	}
 	defer bridge.Close()
 	c := NewClient(NewCookieStore(""), Options{Platform: PlatformDarwin})
+	if runtime.GOOS == "windows" {
+		c = NewClient(NewCookieStore(""), Options{Platform: PlatformWindowsDesktop})
+	}
 	goURL, axURL := c.sortProbeURLs()
 	probe := runOfficialRendererSortProbe(ctx, bridge, goURL, axURL)
 	got := probe.Summary

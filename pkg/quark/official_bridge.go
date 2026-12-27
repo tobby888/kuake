@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin || windows
 
 package quark
 
@@ -12,28 +12,26 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/net/websocket"
 )
 
-const officialMacExecutable = "/Applications/QuarkCloudDrive.app/Contents/MacOS/QuarkCloudDrive"
-
-// OfficialLoginAvailable reports whether the installed macOS official client
+// OfficialLoginAvailable reports whether the installed official desktop client
 // can be used as an isolated native account bridge. It only checks for the
 // executable; profile and protocol failures are reported when it is started.
 func OfficialLoginAvailable() bool {
-	info, err := os.Stat(officialMacExecutable)
-	return err == nil && info.Mode().IsRegular()
+	_, err := officialClientExecutable()
+	return err == nil
 }
 
 // LoginWithOfficialQR uses an isolated instance of the installed official
-// macOS client for the parts that are implemented behind its native
+// desktop client for the parts that are implemented behind its native
 // WirelessSecurityGuard bridge:
 //
 //   - native getTokenForQrcodeLogin supplies token + the genuine __trace_id__;
@@ -97,7 +95,7 @@ func (c *Client) LoginWithOfficialQR(ctx context.Context, hooks LoginHooks) (Acc
 			msg := trimForError(issued.Msg, 160)
 			return AccountInfo{}, &LoginError{Stage: LoginStageToken, Status: int64(issued.Code), Message: msg}
 		}
-		qrURL, err := officialQRURL(token, traceID)
+		qrURL, err := officialQRURLFor(c.profile, token, traceID)
 		if err != nil {
 			return AccountInfo{}, &LoginError{Stage: LoginStageToken, Err: err}
 		}
@@ -247,16 +245,33 @@ type officialPollEnvelope struct {
 	} `json:"data"`
 }
 
-// officialQRURL is the exact template in the official renderer's
-// getScanLoginCodeUrl() for a Cloud Drive desktop client. The biz string is
-// already URL-encoded in that template.
-func officialQRURL(token, traceID string) (string, error) {
+// officialQRURLFor builds the exact template in the official renderer's
+// getScanLoginCodeUrl() for the selected desktop platform. The biz string is
+// already URL-encoded in that template. macOS 7.7.5.841 is a Cloud Drive build
+// (1_uNQL3 / client_id=640); the installed Windows 7.7.5.1119 main renderer
+// keeps LoginConfig's non-CloudDrive branch (8_iWD15 / client_id=533), with
+// platform=win. Do not silently reuse the macOS constants for Windows.
+func officialQRURLFor(p desktopProfile, token, traceID string) (string, error) {
 	if token == "" || traceID == "" || strings.ContainsAny(token+traceID, "\r\n") {
 		return "", errors.New("native QR response missing token or trace id")
 	}
-	return "https://su.quark.cn/1_uNQL3?uc_param_str=&token=" + token +
-		"&tid=" + traceID +
-		"&client_id=640&uc_biz_str=S%3Acustom%7COPT%3ASAREA%400%7COPT%3AIMMERSIVE%401%7COPT%3ABACK_BTN_STYLE%400&platform=mac", nil
+	const biz = "S%3Acustom%7COPT%3ASAREA%400%7COPT%3AIMMERSIVE%401%7COPT%3ABACK_BTN_STYLE%400"
+	switch p.qrPlatform {
+	case "mac":
+		return "https://su.quark.cn/1_uNQL3?uc_param_str=&token=" + token +
+			"&tid=" + traceID + "&client_id=640&uc_biz_str=" + biz + "&platform=mac", nil
+	case "win":
+		return "https://su.quark.cn/8_iWD15?uc_param_str=&token=" + token +
+			"&tid=" + traceID + "&client_id=533&uc_biz_str=" + biz + "&platform=win", nil
+	default:
+		return "", errors.New("native QR profile has no official scan template")
+	}
+}
+
+// officialQRURL is the macOS template helper kept for the original tests and
+// callers that only need the extracted macOS renderer shape.
+func officialQRURL(token, traceID string) (string, error) {
+	return officialQRURLFor(newDesktopProfile(PlatformDarwin), token, traceID)
 }
 
 func (b *officialBridge) pollQR(ctx context.Context, token string) (officialPollEnvelope, error) {
@@ -1029,6 +1044,9 @@ type officialBridge struct {
 	// for its response id. Login diagnostics use it to capture request
 	// headers; it must never log values.
 	onEvent func(method string, params json.RawMessage)
+	// profileFallback is true when the standard private temp/cache/config
+	// directories were not writable and the executable directory was used.
+	profileFallback bool
 }
 
 var errBridgeTransport = errors.New("native bridge transport error")
@@ -1300,20 +1318,17 @@ func errorClass(err error) string {
 }
 
 func startOfficialBridge(ctx context.Context) (*officialBridge, error) {
-	if !OfficialLoginAvailable() {
-		return nil, ErrOfficialLoginUnavailable
-	}
-	profile, err := os.MkdirTemp("", "quarkdav-official-")
+	executable, err := officialClientExecutable()
 	if err != nil {
-		return nil, fmt.Errorf("create isolated official profile: %w", err)
+		return nil, err
 	}
-	if err := os.Chmod(profile, 0o700); err != nil {
-		_ = os.RemoveAll(profile)
-		return nil, fmt.Errorf("protect isolated official profile: %w", err)
+	profile, profileFallback, err := createOfficialProfileDir()
+	if err != nil {
+		return nil, err
 	}
 	// A random loopback port is selected by Chromium itself and written to
 	// DevToolsActivePort in this fresh profile.
-	cmd := exec.Command(officialMacExecutable,
+	cmd := exec.Command(executable,
 		"--remote-debugging-port=0",
 		"--remote-allow-origins=*",
 		"--user-data-dir="+profile,
@@ -1322,12 +1337,12 @@ func startOfficialBridge(ctx context.Context) (*officialBridge, error) {
 	cmd.Dir = profile
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureOfficialCommand(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(profile)
 		return nil, fmt.Errorf("start official client: %w", err)
 	}
-	bridge := &officialBridge{cmd: cmd, profile: profile}
+	bridge := &officialBridge{cmd: cmd, profile: profile, profileFallback: profileFallback}
 	startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	port, err := bridge.waitForDevToolsPort(startCtx)
@@ -1340,9 +1355,69 @@ func startOfficialBridge(ctx context.Context) (*officialBridge, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if bridge.profileFallback {
+			return nil, fmt.Errorf("official native bridge did not start: this quarkdav.exe is running from a restricted directory; copy quarkdav.exe to %%TEMP%% and run that copy: %w", err)
+		}
 		return nil, fmt.Errorf("official native bridge did not start: %w", err)
 	}
 	return bridge, nil
+}
+
+// createOfficialProfileDir prefers the OS temp directory, then the per-user
+// cache/config directories. Some restricted desktop sandboxes deny a freshly
+// built executable any write outside its own directory; as a last resort the
+// executable directory itself is used. The profile keeps the 0700/user-profile
+// ACL behavior of the standard paths and is always removed by officialBridge.Close.
+func createOfficialProfileDir() (string, bool, error) {
+	bases := []string{os.TempDir()}
+	if dir, err := os.UserCacheDir(); err == nil && dir != "" {
+		bases = append(bases, filepath.Join(dir, "quarkdav"))
+	}
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		bases = append(bases, filepath.Join(dir, "quarkdav"))
+	}
+	fallbackIndex := -1
+	if executable, err := os.Executable(); err == nil && executable != "" {
+		bases = append(bases, filepath.Dir(executable))
+		fallbackIndex = len(bases) - 1
+	}
+	profile, usedIndex, err := createOfficialProfileInBases(bases)
+	if err != nil {
+		return "", false, fmt.Errorf("create isolated official profile: %w", err)
+	}
+	return profile, fallbackIndex >= 0 && usedIndex == fallbackIndex, nil
+}
+
+// createOfficialProfileInBases is the testable directory-selection core.
+func createOfficialProfileInBases(bases []string) (string, int, error) {
+	var firstErr error
+	for i, base := range bases {
+		if err := os.MkdirAll(base, 0o700); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		dir, err := os.MkdirTemp(base, "quarkdav-official-")
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			_ = os.RemoveAll(dir)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		return dir, i, nil
+	}
+	if firstErr == nil {
+		firstErr = errors.New("no writable profile directory")
+	}
+	return "", -1, firstErr
 }
 
 func (b *officialBridge) waitForDevToolsPort(ctx context.Context) (int, error) {
@@ -1383,7 +1458,7 @@ func (b *officialBridge) connectRenderer(ctx context.Context, port int) (*websoc
 			_ = resp.Body.Close()
 			if decodeErr == nil {
 				for _, target := range targets {
-					if target.Type != "page" || target.WebSocketDebugger == "" || !strings.Contains(target.URL, "/renderer/index.html") {
+					if target.Type != "page" || target.WebSocketDebugger == "" || !isOfficialCloudDriveRendererURL(target.URL) {
 						continue
 					}
 					// The endpoint is guaranteed loopback; Origin is the same
@@ -1401,6 +1476,16 @@ func (b *officialBridge) connectRenderer(ctx context.Context, port int) (*websoc
 	}
 }
 
+// isOfficialCloudDriveRendererURL selects the first-party cloud drive main
+// renderer only. On Windows the official client also opens Qwen voice-agent
+// pages whose URL ends in "/renderer/index.html" and which expose the same
+// chrome.account namespace; connecting to those makes Drive XHRs cross-origin
+// and fail. The cloud drive target is under /clouddrive/renderer/index.html on
+// both macOS and Windows.
+func isOfficialCloudDriveRendererURL(raw string) bool {
+	return strings.Contains(raw, "/clouddrive/renderer/index.html")
+}
+
 func (b *officialBridge) Close() {
 	if b == nil {
 		return
@@ -1411,31 +1496,19 @@ func (b *officialBridge) Close() {
 	}
 	b.port = 0
 	if b.cmd != nil && b.cmd.Process != nil {
-		pid := b.cmd.Process.Pid
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() {
-			_ = b.cmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-			<-done
-		}
+		stopOfficialProcess(b.cmd)
 		b.cmd = nil
 	}
 	if b.profile != "" {
 		// Helpers may still be flushing their own temporary files after the
 		// browser process exits. Retry briefly so credentials are not left.
-		for i := 0; i < 10; i++ {
+		for i := 0; i < 20; i++ {
 			if os.RemoveAll(b.profile) == nil {
 				if _, err := os.Stat(b.profile); errors.Is(err, os.ErrNotExist) {
 					break
 				}
 			}
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 		}
 		b.profile = ""
 	}

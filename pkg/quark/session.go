@@ -16,19 +16,35 @@ type Session struct {
 	Cookie   string    `json:"cookie"`
 	Nickname string    `json:"nickname,omitempty"`
 	SavedAt  time.Time `json:"saved_at"`
-	// NativeAuth is issued by the official macOS client alongside its
+	// NativeAuth is issued by the official desktop client alongside its
 	// __kuus/__uus cookies. It is secret session material just like Cookie.
 	NativeAuth *NativeAuth `json:"native_auth,omitempty"`
 }
 
-// NativeAuth is the per-account material the official macOS renderer reads
+// NativeAuth is the per-account material the official desktop renderer reads
 // from chrome.account.getUserInfo() and attaches to first-party requests.
 // It is only persisted for sessions established by the isolated official
-// client; legacy web/CAS sessions leave it nil.
+// client on macOS or Windows; legacy web/CAS sessions leave it nil.
 type NativeAuth struct {
 	KPS   string `json:"kps_wg"`
 	Sign  string `json:"sign_wg"`
 	VCode string `json:"vcode"`
+	// Device identity used for the renderer's dynamic `ut`/`mt` query
+	// parameters. Persisting it keeps the same device across reconnects and
+	// avoids being treated as a new device by the Drive gateway.
+	UTDID   string `json:"utdid,omitempty"`
+	UMID    string `json:"umid,omitempty"`
+	Machine string `json:"machine,omitempty"`
+	// Plain account/ticket/member fields are kept alongside the encrypted
+	// kps_wg so the client can periodically refresh the short-lived __kuus
+	// and __uus cookies without launching the official account manager.
+	UID           string `json:"uid,omitempty"`
+	ServiceTicket string `json:"service_ticket,omitempty"`
+	MemberType    string `json:"member_type,omitempty"`
+	// Independent is true when the material was derived by the in-process WSG
+	// native protocol rather than exported from an installed official client.
+	// Reloaded independent sessions must not lazily start that client.
+	Independent bool `json:"independent,omitempty"`
 }
 
 // Complete reports whether all three renderer-injection headers are available

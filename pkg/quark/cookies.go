@@ -166,7 +166,7 @@ func (s *CookieStore) Names() []string {
 
 // HasAuthCookie reports whether at least one Quark login cookie is present.
 func (s *CookieStore) HasAuthCookie() bool {
-	for _, name := range []string{"__puus", "__pus", "ctoken"} {
+	for _, name := range []string{"__puus", "__pus", "ctoken", "__kuus", "__uus"} {
 		if s.Get(name) != "" {
 			return true
 		}

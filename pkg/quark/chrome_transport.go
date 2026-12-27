@@ -186,6 +186,11 @@ func electronChrome130Profile() profiles.ClientProfile {
 // the wire-level TLS/HTTP2 fingerprint that Go's crypto/tls does not match.
 type firstPartyChromeTransport struct {
 	fallback http.RoundTripper
+	// rendererPlatform selects the closest wire profile when a saved native
+	// session has no attached renderer yet: macOS uses the captured Electron
+	// Chrome 130 profile, Windows uses the closest stock Chrome profile while
+	// the official browser bridge remains the primary Windows transport.
+	rendererPlatform string
 
 	// Browser-bridge mode: production macOS first-party API requests are
 	// executed by the installed official Electron renderer via XHR. The
@@ -241,6 +246,15 @@ func (t *firstPartyChromeTransport) attachBridge(b browserBridge) {
 	t.bridgeMu.Lock()
 	t.bridge = b
 	t.bridgeOwned = true
+	t.bridgeMu.Unlock()
+}
+
+// disableOfficialBridgeFactory permanently clears lazy official-client
+// creation on this transport. The independent native login calls this before
+// any post-login API request so it can never spawn the installed client.
+func (t *firstPartyChromeTransport) disableOfficialBridgeFactory() {
+	t.bridgeMu.Lock()
+	t.factory = nil
 	t.bridgeMu.Unlock()
 }
 
@@ -336,9 +350,13 @@ func (t *firstPartyChromeTransport) RoundTrip(req *http.Request) (*http.Response
 		return t.roundTripViaBridge(req, b)
 	}
 	t.once.Do(func() {
+		clientProfile := electronChrome130Profile()
+		if t.rendererPlatform == "windows" {
+			clientProfile = profiles.Chrome_133
+		}
 		t.client, t.err = tls_client.NewHttpClient(
 			tls_client.NewNoopLogger(),
-			tls_client.WithClientProfile(electronChrome130Profile()),
+			tls_client.WithClientProfile(clientProfile),
 			tls_client.WithRandomTLSExtensionOrder(),
 			tls_client.WithTimeoutSeconds(60),
 			tls_client.WithNotFollowRedirects(),

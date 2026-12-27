@@ -26,8 +26,10 @@ const (
 	//
 	//	quark-cloud-drive/2.5.40 Channel/pckk_other_ch
 	//
-	// On macOS NewClient selects DefaultMacUserAgent and the matching darwin
-	// protocol profile instead; see platform.go.
+	// On macOS NewClient selects DefaultMacUserAgent; on Windows it selects
+	// DefaultWindowsDesktopUserAgent. Both use their matching desktop profile;
+	// see platform.go. This Channel-suffixed value remains for legacy Windows
+	// compatibility and historical download tests.
 	//
 	// The /1/clouddrive/file/download endpoint only admits multi-GiB files for
 	// requests carrying that desktop marker. A plain browser UA receives HTTP
@@ -46,23 +48,30 @@ type Options struct {
 	PanBaseURL   string
 	// UserAgent overrides the desktop User-Agent for Drive API and CDN
 	// requests. Leave empty for the platform default (DefaultMacUserAgent on
-	// macOS, DefaultUserAgent otherwise); a plain browser UA makes
+	// macOS, DefaultWindowsDesktopUserAgent on Windows, DefaultUserAgent
+	// otherwise); a plain browser UA makes
 	// /1/clouddrive/file/download reject large files with code 23018.
 	UserAgent string
 	// Platform selects the desktop request profile. The zero value follows
-	// runtime.GOOS: macOS uses the darwin native-client profile and other
-	// systems keep the original Windows/web profile. Set PlatformDarwin to
-	// exercise the macOS protocol explicitly, or PlatformWindows to pin the
-	// legacy behavior on a Mac.
+	// runtime.GOOS: macOS uses the darwin desktop profile, Windows uses the
+	// Windows 7.7.5.1119 desktop profile, and other systems keep the original
+	// legacy profile. Set PlatformDarwin or PlatformWindowsDesktop to exercise
+	// either desktop protocol explicitly, or PlatformWindows to pin legacy.
 	Platform PlatformProfile
-	// DeviceModel overrides the device_model request parameter on macOS. Leave
-	// empty to use the Mac's detected marketing model, falling back to "Mac".
+	// DeviceModel overrides the device_model request parameter on desktop
+	// profiles. Leave empty to use the detected model (Mac marketing model or
+	// Windows manufacturer), with "Mac"/"Windows" fallbacks.
 	DeviceModel string
 	// NativeAuth carries the account-bound WSG headers issued by the official
-	// macOS client. It is normally filled from Session.NativeAuth, never from
-	// an untrusted QR or server response alone.
+	// desktop client (macOS or Windows). It is normally filled from
+	// Session.NativeAuth, never from an untrusted QR or server response alone.
 	NativeAuth *NativeAuth
-	CacheTTL   time.Duration
+	// NativeAccountBaseURL overrides the WSG account gateway used by the
+	// independent desktop QR login implementation. Leave empty for the
+	// production host https://access-open.quark.cn; tests may point it at an
+	// httptest server (with AllowInsecure-style http:// URLs).
+	NativeAccountBaseURL string
+	CacheTTL             time.Duration
 	// AllowInsecure permits http:// download and upload URLs. It is intended for
 	// httptest servers only; production Quark URLs are HTTPS.
 	AllowInsecure bool
@@ -85,6 +94,9 @@ type Client struct {
 	loginClient *http.Client
 	dataClient  *http.Client
 	nativeAuth  NativeAuth
+	// nativeDevice is the stable, non-secret device identity used in
+	// client_info for the independent native account protocol.
+	nativeDevice nativeAccountDevice
 
 	cacheMu  sync.RWMutex
 	dirCache map[string]dirCacheEntry
@@ -118,6 +130,9 @@ func NewClient(store *CookieStore, opts Options) *Client {
 	if opts.PanBaseURL == "" {
 		opts.PanBaseURL = DefaultPanBase
 	}
+	if opts.NativeAccountBaseURL == "" {
+		opts.NativeAccountBaseURL = DefaultNativeAccountBase
+	}
 	profile := newDesktopProfile(opts.Platform)
 	if model := strings.TrimSpace(opts.DeviceModel); model != "" {
 		profile.deviceName = model
@@ -134,6 +149,7 @@ func NewClient(store *CookieStore, opts Options) *Client {
 	opts.DriveBaseURL = strings.TrimRight(opts.DriveBaseURL, "/")
 	opts.AuthBaseURL = strings.TrimRight(opts.AuthBaseURL, "/")
 	opts.PanBaseURL = strings.TrimRight(opts.PanBaseURL, "/")
+	opts.NativeAccountBaseURL = strings.TrimRight(opts.NativeAccountBaseURL, "/")
 
 	base := opts.Transport
 	if base == nil {
@@ -158,27 +174,51 @@ func NewClient(store *CookieStore, opts Options) *Client {
 		dlCache:             make(map[string]downloadLink),
 		dlPending:           make(map[string]*downloadFlight),
 		downloadSegmentSize: opts.DownloadSegmentSize,
+		nativeDevice:        newNativeAccountDevice(),
 	}
 	if opts.NativeAuth.Complete() {
 		c.nativeAuth = *opts.NativeAuth
+		knownUTDID := discoverNativeUTDID()
+		if knownUTDID != "" && (c.nativeAuth.UTDID == "" || strings.HasPrefix(c.nativeAuth.UTDID, "qre")) {
+			// Sessions created before UTDID discovery persisted a random qre…
+			// identifier. Adopt the machine's registered identity so the Drive
+			// device-limit callback accepts file operations.
+			c.nativeAuth.UTDID = knownUTDID
+			c.nativeDevice.UTDID = knownUTDID
+			opts.NativeAuth.UTDID = knownUTDID
+		} else if c.nativeAuth.UTDID != "" {
+			c.nativeDevice.UTDID = c.nativeAuth.UTDID
+		}
+		if c.nativeAuth.UMID != "" {
+			c.nativeDevice.UMID = c.nativeAuth.UMID
+		}
+		if c.nativeAuth.Machine != "" {
+			c.nativeDevice.Machine = c.nativeAuth.Machine
+		}
 	}
-	// Production macOS first-party JSON requests go through Chromium's
-	// TLS/HTTP2 fingerprint, matching the official renderer that returns
-	// code 0 for the same URL and headers. Custom transports (tests and
-	// explicit proxies) keep full control, and CDN/OSS keep the Go base.
+	// Production desktop first-party JSON requests go through the official
+	// renderer browser bridge when a native session is available, with a
+	// Chromium TLS/HTTP2 fallback for non-bridged paths. Custom transports
+	// (tests and explicit proxies) keep full control, and CDN/OSS keep the Go
+	// base.
 	apiBase := base
 	loginBase := base
 	var chromeRT *firstPartyChromeTransport
 	if profile.rendererHeaders && opts.Transport == nil {
 		chromeRT = newFirstPartyChromeTransport(base)
+		chromeRT.rendererPlatform = profile.rendererPlatform
 		chromeRT.store = store
 		chromeRT.authFn = func() NativeAuth { return c.nativeAuth }
 		if opts.NativeAuth != nil && opts.NativeAuth.Complete() {
-			// A saved native macOS session gets a fresh isolated official
+			// A saved native desktop session gets a fresh isolated official
 			// renderer on first use, with cookies and WSG headers injected.
 			// Fresh QR clients attach their authenticated login bridge instead;
 			// legacy/public sessions keep the TLS-impersonation fallback.
-			chromeRT.factory = newOfficialBrowserBridge
+			// Sessions marked Independent were established without an installed
+			// client and must stay on the direct first-party transport.
+			if opts.NativeAuth == nil || !opts.NativeAuth.Independent {
+				chromeRT.factory = newOfficialBrowserBridge
+			}
 		}
 		apiBase = chromeRT
 		loginBase = chromeRT
@@ -208,9 +248,9 @@ func (c *Client) NativeAuth() *NativeAuth {
 	return &copy
 }
 
-// attachOfficialBridge gives this client's macOS first-party transport an
-// already authenticated official renderer, transferring ownership so the
-// rendered login session can serve subsequent Drive API calls.
+// attachOfficialBridge gives this client's first-party transport an already
+// authenticated official renderer, transferring ownership so the rendered
+// login session can serve subsequent Drive API calls.
 func (c *Client) attachOfficialBridge(b browserBridge) bool {
 	if c == nil || c.apiClient == nil {
 		return false
@@ -244,9 +284,21 @@ func (c *Client) Close() {
 	}
 }
 
+// disableOfficialBridgeFactory turns a desktop first-party transport into its
+// direct TLS fallback for the independent native login path. It does not
+// affect a bridge that was already attached explicitly.
+func (c *Client) disableOfficialBridgeFactory() {
+	if c == nil || c.apiClient == nil {
+		return
+	}
+	if t, ok := c.apiClient.Transport.(*firstPartyChromeTransport); ok {
+		t.disableOfficialBridgeFactory()
+	}
+}
+
 // UsesDefaultEndpoints reports whether this client talks to the production
-// Quark hosts. The macOS official-client login bridge is only used for those
-// hosts; custom gateways and httptest fixtures keep the public CAS flow.
+// Quark hosts. The official-client login bridge is only used for those hosts;
+// custom gateways and httptest fixtures keep the public CAS flow.
 func (c *Client) UsesDefaultEndpoints() bool {
 	return c.opts.DriveBaseURL == DefaultDriveBase &&
 		c.opts.AuthBaseURL == DefaultAuthBase &&
@@ -311,15 +363,21 @@ func (c *Client) networkRetryDelay(attempt int) time.Duration {
 func (c *Client) setAPIHeaders(req *http.Request, hasBody bool) {
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	if c.profile.rendererHeaders {
-		// Values captured from the official macOS renderer's XHR final
+		// Values captured from the official desktop renderer's XHR final
 		// headers (CDP requestWillBeSentExtraInfo): Chromium client hints,
 		// Fetch Metadata, Accept-Language, and NO Origin/Referer. The old Go
 		// Origin/Referer and Channel-suffixed UA do not belong to this
 		// renderer request and trigger 14007 "[parms forbid]".
 		req.Header.Set("Accept-Language", macAcceptLanguage)
-		req.Header.Set("Sec-CH-UA", macSecCHUA)
-		req.Header.Set("Sec-CH-UA-Mobile", macSecCHUAMobile)
-		req.Header.Set("Sec-CH-UA-Platform", macSecCHUAPlatform)
+		if c.profile.rendererPlatform == "windows" {
+			req.Header.Set("Sec-CH-UA", winSecCHUA)
+			req.Header.Set("Sec-CH-UA-Mobile", winSecCHUAMobile)
+			req.Header.Set("Sec-CH-UA-Platform", winSecCHUAPlatform)
+		} else {
+			req.Header.Set("Sec-CH-UA", macSecCHUA)
+			req.Header.Set("Sec-CH-UA-Mobile", macSecCHUAMobile)
+			req.Header.Set("Sec-CH-UA-Platform", macSecCHUAPlatform)
+		}
 		req.Header.Set("Sec-Fetch-Site", macSecFetchSite)
 		req.Header.Set("Sec-Fetch-Mode", macSecFetchMode)
 		req.Header.Set("Sec-Fetch-Dest", macSecFetchDest)
@@ -382,6 +440,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 		q[k] = append([]string(nil), vals...)
 	}
 	c.profile.applyDriveDefaults(q)
+	c.applyNativeRendererParams(q)
 	fullURL := c.opts.DriveBaseURL + endpoint
 	encoded := q.Encode()
 	if c.profile.axiosEncoding {
@@ -395,6 +454,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 	var lastErr error
 	transportAttempt := 0
 	for attempt := 0; attempt < maxAPIAttempts; attempt++ {
+		c.refreshNativeCookies(time.Now())
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
