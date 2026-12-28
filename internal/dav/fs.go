@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -46,12 +48,40 @@ func NewFileSystem(client *quark.Client, opts Options) (*FileSystem, error) {
 	}
 	dir := opts.TempDir
 	if dir == "" {
-		dir = os.TempDir()
+		dir = defaultTempDir()
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// A read-only service can relay directly when no default cache is
+	// available. An explicit --temp-dir must still be honored or rejected.
+	if err := os.MkdirAll(dir, 0o700); err != nil && (!opts.ReadOnly || opts.TempDir != "") {
 		return nil, fmt.Errorf("dav: prepare temp dir: %w", err)
 	}
 	return &FileSystem{client: client, readOnly: opts.ReadOnly, tempDir: dir}, nil
+}
+
+// TempDir lets the TUI keep temporary playlists alongside playback chunks.
+func (fs *FileSystem) TempDir() string { return fs.tempDir }
+
+func defaultTempDir() string {
+	dir := os.TempDir()
+	if runtime.GOOS != "windows" {
+		return dir
+	}
+	// A low-integrity Windows terminal may see the normal temp directory
+	// but only be allowed to create files in its Low subdirectory.
+	dirs := []string{dir, filepath.Join(dir, "Low", "quarkdav")}
+	if local := os.Getenv("LOCALAPPDATA"); filepath.IsAbs(local) {
+		dirs = append(dirs, filepath.Join(local, "Temp", "Low", "quarkdav"))
+	}
+	for _, candidate := range dirs {
+		if err := os.MkdirAll(candidate, 0o700); err != nil {
+			continue
+		}
+		if probe, err := createVideoFile(candidate); err == nil {
+			probe.Close()
+			return candidate
+		}
+	}
+	return dir
 }
 
 type requestStateKey struct{}
@@ -243,6 +273,9 @@ func (fs *FileSystem) RemoveAll(ctx context.Context, name string) error {
 	if fs.readOnly {
 		return &os.PathError{Op: "remove", Path: clean, Err: os.ErrPermission}
 	}
+	if fs.client.IsOAuth() {
+		return denyOAuthWrite(ctx)
+	}
 	fs.writeMu.Lock()
 	defer fs.writeMu.Unlock()
 	fs.client.InvalidateCache()
@@ -315,6 +348,9 @@ func (fs *FileSystem) Rename(ctx context.Context, oldName, newName string) error
 	// exist on Quark) is a no-op; any other existing entry is a conflict.
 	if existing, err := fs.client.FindChild(ctx, newParentFID, newBase); err == nil {
 		if existing.FID != item.FID {
+			if fs.client.IsOAuth() {
+				return denyOAuthWrite(ctx)
+			}
 			return &os.PathError{Op: "rename", Path: newClean, Err: os.ErrExist}
 		}
 		return nil

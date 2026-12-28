@@ -30,6 +30,18 @@ var (
 	// to "文件不支持下载", 41060 to "版权文件不支持下载" and 25004 to
 	// "文件总大小超限". These are policy answers, not transient failures.
 	ErrDownloadUnsupported = errors.New("quark: file does not support download")
+	// ErrOfflineInvalidLink means the value is not a magnet:? URI.
+	ErrOfflineInvalidLink = errors.New("quark: invalid offline link")
+	// ErrOfflineTimeout means the cloud did not finish parsing within 60s.
+	ErrOfflineTimeout = errors.New("quark: offline parse timed out")
+	// ErrShareLinkInvalid means the text is not a recognised Quark share link.
+	ErrShareLinkInvalid = errors.New("quark: invalid share link")
+	// ErrSharePasscodeRequired means the share needs an extraction code.
+	ErrSharePasscodeRequired = errors.New("quark: share passcode required")
+	// ErrShareExpired means the share was deleted, expired, or cancelled.
+	ErrShareExpired = errors.New("quark: share expired or deleted")
+	// ErrShareNotFound means the share listing is empty.
+	ErrShareNotFound = errors.New("quark: no files in share")
 )
 
 // APIError is a structured business or HTTP error returned by Quark.
@@ -72,7 +84,7 @@ func (e *APIError) Error() string {
 func (e *APIError) Is(target error) bool {
 	switch target {
 	case ErrAuthExpired:
-		return e.Code == 31001 || e.Code == 31004 || e.HTTPStatus == http.StatusUnauthorized
+		return e.Code == 31001 || e.Code == 31004 || e.Code == 11000 || e.Code == 11001 || e.HTTPStatus == http.StatusUnauthorized
 	case ErrNotFound:
 		return e.Code == 14013 || e.Code == 21001 || e.HTTPStatus == http.StatusNotFound
 	case ErrConflict:
@@ -84,7 +96,7 @@ func (e *APIError) Is(target error) bool {
 	case ErrTooLarge:
 		return e.Code == 32004
 	case ErrRateLimited:
-		return e.Code == 429 || e.HTTPStatus == http.StatusTooManyRequests
+		return e.Code == 429 || e.Code == 42900 || e.HTTPStatus == http.StatusTooManyRequests
 	case ErrDownloadUnsupported:
 		return e.Code == 23018 || e.Code == 38001 || e.Code == 41060 || e.Code == 25004
 	}

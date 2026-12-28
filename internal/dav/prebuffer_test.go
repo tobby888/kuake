@@ -7,6 +7,8 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"testing"
 
 	"github.com/kuake/quarkdav/internal/dav"
@@ -88,6 +90,67 @@ func TestInfusePrebufferAfterProbes(t *testing.T) {
 	get("bytes=2097148-2097151", data[2097148:2<<20])
 	if e.mock.CDNGetCount() != 4 {
 		t.Fatal("direct playback did not cache the first minute")
+	}
+}
+
+func TestDirectPlaybackCacheClients(t *testing.T) {
+	e := newEnv(t, true, true)
+	_, data := testMovie(t, e)
+	const windows = runtime.GOOS == "windows"
+	for _, tc := range []struct {
+		agent string
+		cache bool
+	}{
+		{"Infuse/8", true},
+		{"Firecore/1.0", true},
+		{"PotPlayer/26.08.19(Windows NT 10.0; Win64; x64)", windows},
+		{"Daum PotPlayer", windows},
+		{"VLC/3.0.21 LibVLC/3.0.21", windows},
+		{"LibVLC/3.0", windows},
+		{"mpv 0.38.0", windows},
+		{"Lavf/61.7", false},
+		{"Mozilla/5.0 (Windows NT 10.0; Win64; x64)", false},
+		{"NotPotPlayer/1.0 myVLC/2.0 mpv-helper/3.0", false},
+	} {
+		t.Run(tc.agent, func(t *testing.T) {
+			e.fs.ClearVideoCache()
+			req := e.req(t, "GET", "/movie.mkv", nil, true)
+			req.Header.Set("User-Agent", tc.agent)
+			req.Header.Set("Range", "bytes=0-1048575")
+			resp, body := e.do(t, req)
+			if resp.StatusCode != 206 || !bytes.Equal(body, data[:1<<20]) {
+				t.Fatalf("HTTP %d, %d bytes", resp.StatusCode, len(body))
+			}
+			if size := e.fs.VideoCacheSize(); (size > 0) != tc.cache {
+				t.Fatalf("cache size = %d, want active = %t", size, tc.cache)
+			}
+		})
+	}
+}
+
+func TestDirectPlaybackCacheOptOut(t *testing.T) {
+	e := newEnv(t, true, false)
+	_, data := testMovie(t, e)
+	c := quark.NewClient(e.client.Store(), quark.Options{
+		DriveBaseURL: e.mock.URL, AllowInsecure: true, DisablePrefetch: true,
+	})
+	defer c.Close()
+	fs, err := dav.NewFileSystem(c, dav.Options{ReadOnly: true, TempDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	h := dav.NewHandler(fs, dav.ServerOptions{})
+	for _, agent := range []string{"PotPlayer/1.7", "Infuse/8"} {
+		req := httptest.NewRequest(http.MethodGet, "/movie.mkv", nil)
+		req.RemoteAddr = "127.0.0.1:8090"
+		req.Header.Set("User-Agent", agent)
+		req.Header.Set("Range", "bytes=0-1048575")
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		if resp.Code != 206 || !bytes.Equal(resp.Body.Bytes(), data[:1<<20]) || fs.VideoCacheSize() != 0 {
+			t.Fatalf("%s: HTTP %d, %d bytes, cache %d", agent, resp.Code, resp.Body.Len(), fs.VideoCacheSize())
+		}
 	}
 }
 

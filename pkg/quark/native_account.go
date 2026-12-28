@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -596,26 +597,212 @@ func deriveNativeCredentials(device nativeAccountDevice, uid, ticket, nickname, 
 	}, nil
 }
 
-// refreshNativeCookies renews the short-lived __kuus/__uus cookies exactly as
-// the official renderer's kuusManager and getUus loop do. Drive JSON endpoints
-// tolerate somewhat stale cookies, but the download CDN callback rejects an
-// expired __kuus with "require login [auth expired]".
-func (c *Client) refreshNativeCookies(now time.Time) {
-	if c == nil || c.store == nil || !c.nativeAuth.Independent || c.nativeAuth.UID == "" || c.nativeAuth.ServiceTicket == "" {
+// The official main process refreshes KUUS and UUS in loopCheckUUS() every
+// 30 seconds. KuusManager additionally guards its cached value with a 60
+// second getter, but the 30-second loop is what determines how stale a cookie
+// may be when the renderer sends it. Since this package has no Electron main
+// loop, each request acts as that refresh tick: values older than one official
+// loop interval are regenerated before use. This gives the same freshness
+// guarantee as the official client without a timer that would keep rewriting
+// the session file while the client is idle.
+const nativeCookieLoopInterval = 30 * time.Second
+
+type nativeCookieIdentity struct {
+	UID           string
+	ServiceTicket string
+	MemberType    string
+}
+
+// nativeCookieState copies the official client's in-memory model. KuusManager
+// and the UUS updater never decrypt the cookie they last issued; they compare
+// against an in-memory update clock and immediately regenerate after a ticket,
+// account, or member-type change. Wall-clock UnixNano is stored explicitly so
+// a laptop suspend/resume cannot leave a cookie looking fresh to a monotonic
+// clock while its server-visible timestamp is already stale.
+type nativeCookieState struct {
+	mu          sync.Mutex
+	identity    nativeCookieIdentity
+	initialized bool
+	kuus        string
+	uus         string
+	kuusAt      int64
+	uusAt       int64
+}
+
+func nativeCookieDue(last int64, now time.Time, interval time.Duration) bool {
+	if last == 0 {
+		return true
+	}
+	elapsed := now.UnixNano() - last
+	// A backward wall-clock adjustment must not postpone refresh forever.
+	return elapsed < 0 || time.Duration(elapsed) >= interval
+}
+
+// recoverNativeAuthSecrets fills uid / service_ticket / member_type from
+// material already present on disk: kps_wg is WSG(base64) of
+// "token=<ticket>&uid=<uid>&nickname=<name>" and __uus carries cdmt=<member>.
+// Official-desktop-exported sessions only store the opaque headers, so this
+// lets the client refresh the short-lived __kuus cookie without re-login.
+func (c *Client) recoverNativeAuthSecrets() {
+	if c == nil || !c.nativeAuth.Complete() {
 		return
 	}
-	parts := make([]string, 0, 2)
-	if kuus, err := nativeWSGEncryptBase64(nativeWSGNumber, []byte(fmt.Sprintf("ucid=%s&st=%s&time=%d", c.nativeAuth.UID, c.nativeAuth.ServiceTicket, now.Unix()))); err == nil {
-		parts = append(parts, "__kuus="+kuus)
-	}
-	if c.nativeAuth.MemberType != "" {
-		uusPlain := fmt.Sprintf("ucid=%s&time=%d&cdmt=%s&ve=%s&sv=release", c.nativeAuth.UID, now.UnixMilli(), c.nativeAuth.MemberType, nativeAccountVersionStr)
-		if uus, err := nativeWSGEncryptBase64(nativeWSGNumber, []byte(uusPlain)); err == nil {
-			parts = append(parts, "__uus="+uus)
+	// kps_wg and __uus are the authoritative material issued at login. Always
+	// refresh the convenience fields from them when they decrypt: a session
+	// that survived a re-login or header capture may still carry stale plain
+	// uid/ticket/member values from the previous identity.
+	if num, plain, err := nativeWSGDecryptBase64(c.nativeAuth.KPS); err == nil && num == nativeWSGNumber {
+		uid, ticket := parseNativeKPS(string(plain))
+		if uid != "" {
+			c.nativeAuth.UID = uid
+		}
+		if ticket != "" {
+			c.nativeAuth.ServiceTicket = ticket
 		}
 	}
-	if len(parts) > 0 {
-		c.store.MergeHeader(strings.Join(parts, "; "))
+	if c.store != nil {
+		// Membership can legitimately be absent for a basic account, but a
+		// decodable cookie still carries the authoritative value.
+		if uus := c.store.Get("__uus"); uus != "" {
+			if num, plain, err := nativeWSGDecryptBase64(uus); err == nil && num == nativeWSGNumber {
+				text := string(plain)
+				member := nativeFieldValue(text, "cdmt")
+				ucid := nativeFieldValue(text, "ucid")
+				if member != "" && (c.nativeAuth.UID == "" || ucid == c.nativeAuth.UID) {
+					c.nativeAuth.MemberType = member
+				}
+			}
+		}
+	}
+}
+
+// parseNativeKPS extracts token and uid from the decrypted kps_wg header.
+func parseNativeKPS(plain string) (uid, ticket string) {
+	for _, field := range strings.Split(plain, "&") {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "uid":
+			uid = value
+		case "token":
+			ticket = value
+		}
+	}
+	return uid, ticket
+}
+
+// nativeFieldValue returns a top-level form field from a decrypted WSG
+// payload, without decoding nested values.
+func nativeFieldValue(plain, name string) string {
+	for _, field := range strings.Split(plain, "&") {
+		key, value, ok := strings.Cut(field, "=")
+		if ok && key == name {
+			return value
+		}
+	}
+	return ""
+}
+
+// refreshNativeCookies renews __kuus/__uus like the official main process's
+// loopCheckUUS(), KuusManager.update() and syncCloudDriveAuthCookies(). A fresh
+// client refreshes immediately (the official cold-start queryAll does the
+// same), a 30-second interval prevents needless persistence writes, and an
+// account/ticket/member-type change rotates the cookies immediately.
+//
+// The state lock covers the complete compare-generate-write cycle. Previously
+// several prebuffer workers could all observe a stale cookie and rotate it
+// independently, sending different __kuus values on concurrently opened CDN
+// ranges. Serializing this cycle mirrors the single-threaded Electron main
+// process and removes that intermittent auth-expired failure mode.
+func (c *Client) refreshNativeCookies(now time.Time) {
+	c.refreshNativeCookiesMode(now, false)
+}
+
+// forceRefreshNativeCookies retries a request whose server rejected the
+// current native cookie even though the local 30-second clock had not elapsed.
+func (c *Client) forceRefreshNativeCookies(now time.Time) {
+	c.refreshNativeCookiesMode(now, true)
+}
+
+func (c *Client) refreshNativeCookiesMode(now time.Time, force bool) {
+	if c == nil || c.store == nil || c.nativeAuth.UID == "" || c.nativeAuth.ServiceTicket == "" {
+		return
+	}
+	identity := nativeCookieIdentity{
+		UID:           c.nativeAuth.UID,
+		ServiceTicket: c.nativeAuth.ServiceTicket,
+		MemberType:    c.nativeAuth.MemberType,
+	}
+	c.nativeCookies.mu.Lock()
+	defer c.nativeCookies.mu.Unlock()
+	state := &c.nativeCookies
+	if !state.initialized || state.identity != identity {
+		state.identity = identity
+		state.initialized = true
+		state.kuusAt = 0
+		state.uusAt = 0
+	}
+	if force {
+		state.kuusAt = 0
+		state.uusAt = 0
+	}
+
+	updates := make([]string, 0, 2)
+	if state.kuus == "" || nativeCookieDue(state.kuusAt, now, nativeCookieLoopInterval) {
+		plain := fmt.Sprintf("ucid=%s&st=%s&time=%d", identity.UID, identity.ServiceTicket, now.Unix())
+		if kuus, err := nativeWSGEncryptBase64(nativeWSGNumber, []byte(plain)); err == nil {
+			if kuus != state.kuus {
+				state.kuus = kuus
+				state.kuusAt = now.UnixNano()
+			}
+		}
+	}
+	if state.kuus != "" && c.store.Get("__kuus") != state.kuus {
+		updates = append(updates, "__kuus="+state.kuus)
+	}
+
+	if identity.MemberType != "" && (state.uus == "" || nativeCookieDue(state.uusAt, now, nativeCookieLoopInterval)) {
+		plain := fmt.Sprintf("ucid=%s&time=%d&cdmt=%s&ve=%s&sv=release",
+			identity.UID, now.UnixMilli(), identity.MemberType, nativeAccountVersionStr)
+		if uus, err := nativeWSGEncryptBase64(nativeWSGNumber, []byte(plain)); err == nil {
+			if uus != state.uus {
+				state.uus = uus
+				state.uusAt = now.UnixNano()
+			}
+		}
+	}
+	if state.uus != "" && c.store.Get("__uus") != state.uus {
+		updates = append(updates, "__uus="+state.uus)
+	}
+	if len(updates) > 0 {
+		c.store.MergeHeader(strings.Join(updates, "; "))
+	}
+}
+
+// seedNativeCookies records cookies generated while completing login. The
+// official queryAll installs getUus() and KuusManager's value together; doing
+// the same avoids an extra rotation on the first request after login.
+func (c *Client) seedNativeCookies(now time.Time, kuus, uus string) {
+	if c == nil {
+		return
+	}
+	// Keep the locked mutex in place while replacing the login values.
+	state := &c.nativeCookies
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.identity = nativeCookieIdentity{
+		UID:           c.nativeAuth.UID,
+		ServiceTicket: c.nativeAuth.ServiceTicket,
+		MemberType:    c.nativeAuth.MemberType,
+	}
+	state.initialized = true
+	state.kuus, state.uus = kuus, uus
+	state.kuusAt = now.UnixNano()
+	state.uusAt = 0
+	if uus != "" {
+		state.uusAt = now.UnixNano()
 	}
 }
 
@@ -708,10 +895,16 @@ func (c *Client) finishNativeLogin(ctx context.Context, ticket, uidHint string) 
 		Independent: true,
 	}
 	c.store.MergeHeader("__kuus=" + preliminary.KUUS)
+	c.seedNativeCookies(now, preliminary.KUUS, "")
 	memberType, err := c.nativeMemberType(ctx)
 	if err != nil {
 		return AccountInfo{}, &LoginError{Stage: LoginStageExchange, Err: fmt.Errorf("native member_type: %w", err)}
 	}
+	// The member lookup can take seconds. Build the final cookies at the same
+	// point in the sequence as the official client's queryAll: after member
+	// info and getUus have returned, not with the timestamp captured before
+	// that network call.
+	now = time.Now()
 	creds, err := deriveNativeCredentials(c.nativeDevice, uid, ticket, nickname, memberType, vcode, now)
 	if err != nil {
 		return AccountInfo{}, &LoginError{Stage: LoginStageExchange, Err: err}
@@ -723,6 +916,7 @@ func (c *Client) finishNativeLogin(ctx context.Context, ticket, uidHint string) 
 		Independent: true,
 	}
 	c.store.MergeHeader("__kuus=" + creds.KUUS + "; __uus=" + creds.UUS)
+	c.seedNativeCookies(now, creds.KUUS, creds.UUS)
 	auth := c.nativeAuth
 	return AccountInfo{Nickname: nickname, UserID: uid, AvatarURL: avatarURL, NativeAuth: &auth}, nil
 }

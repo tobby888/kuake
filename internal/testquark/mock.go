@@ -5,9 +5,12 @@
 package testquark
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -108,6 +111,11 @@ type Server struct {
 	preCount  int
 	finishCnt int
 	commitCnt int
+
+	offlineParseCalls  int
+	offlineSubmitCalls int
+	offlineTaskID      string
+	offlineTaskPoll    int
 
 	ossCookieSeen  bool
 	cdnCookieSeen  bool
@@ -587,6 +595,14 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.handleDownload(w, r)
 	case p == "/1/clouddrive/file/upload/pre":
 		s.handleUploadPre(w, r)
+	case p == "/1/clouddrive/file/system_path":
+		s.handleSystemPath(w, r)
+	case p == "/1/clouddrive/offline/download/parse":
+		s.handleOfflineParse(w, r)
+	case p == "/1/clouddrive/offline/download/submit":
+		s.handleOfflineSubmit(w, r)
+	case p == "/1/clouddrive/offline/save_to/progress":
+		s.handleOfflineProgress(w, r)
 	case p == "/1/clouddrive/file/update/hash":
 		s.handleUpdateHash(w, r)
 	case p == "/1/clouddrive/file/upload/auth":
@@ -1390,10 +1406,218 @@ func xmlError(w http.ResponseWriter, status int, code, message string) {
 	_, _ = fmt.Fprintf(w, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>%s</Code><Message>%s</Message></Error>", code, message)
 }
 
+// handleSystemPath emulates /1/clouddrive/file/system_path for the two
+// official scenes the tests use: offline_bt ("来自：BT磁力链下载") and offline
+// ("来自：云收藏"). Folders are created lazily once and reused thereafter.
+func (s *Server) handleSystemPath(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.driveAuthorized(w, r, false) {
+		return
+	}
+	var b struct {
+		Scene string `json:"scene"`
+	}
+	if err := decodeBody(r, &b); err != nil {
+		writeCodeError(w, 14000, "bad body")
+		return
+	}
+	names := map[string]string{"offline_bt": "来自：BT磁力链下载", "offline": "来自：云收藏"}
+	name, ok := names[b.Scene]
+	if !ok {
+		writeCodeError(w, 14000, "unknown scene")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var fid string
+	for _, n := range s.nodes {
+		if n.FileName == name && n.Dir && n.PdirFID == "0" {
+			fid = n.FID
+			break
+		}
+	}
+	if fid == "" {
+		fid = s.nextFIDLocked()
+		s.addNodeLocked("0", fid, name, true, nil)
+	}
+	writeOK(w, map[string]any{"path_files": []map[string]any{
+		{"fid": "0", "file_name": "全部文件"},
+		{"fid": fid, "file_name": name},
+	}}, nil)
+}
+
 func xmlEscape(s string) string {
 	var b strings.Builder
 	_ = xml.EscapeText(&b, []byte(s))
 	return b.String()
+}
+
+// decodeOfflineBody decodes an offline-endpoint request body. The SDK sends
+// WSG frames: base64(be16(0x3714) || AES-128-CBC-PKCS7(json)) with the key
+// derived from the production seed. Plaintext JSON is also accepted so the
+// mock can be driven by hand.
+func decodeOfflineBody(r *http.Request) (map[string]any, error) {
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, "{") {
+		var b map[string]any
+		return b, json.Unmarshal(raw, &b)
+	}
+	enc, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil || len(enc) < 18 || (len(enc)-2)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("invalid WSG frame")
+	}
+	if binary.BigEndian.Uint16(enc[:2]) != 0x3714 {
+		return nil, fmt.Errorf("unexpected WSG key number")
+	}
+	sum := md5.Sum([]byte("64b6dab569294b3e99ad04e140b66302"))
+	key := []byte(hex.EncodeToString(sum[:]))[:16]
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	plain := make([]byte, len(enc)-2)
+	cipher.NewCBCDecrypter(block, key).CryptBlocks(plain, enc[2:])
+	if len(plain) == 0 {
+		return nil, fmt.Errorf("empty WSG plaintext")
+	}
+	pad := int(plain[len(plain)-1])
+	if pad < 1 || pad > aes.BlockSize || pad > len(plain) {
+		return nil, fmt.Errorf("bad WSG padding")
+	}
+	plain = plain[:len(plain)-pad]
+	var b map[string]any
+	return b, json.Unmarshal(plain, &b)
+}
+
+// ---- Offline / magnet endpoints (WSG bodies are accepted as plaintext JSON) ----
+
+// handleOfflineParse emulates /1/clouddrive/offline/download/parse. The first
+// request (no token) returns a short-lived parse token; a follow-up carrying
+// that token reports finished=true with a real file named movie.mkv (123456
+// bytes) plus the torrent title used by the tests.
+func (s *Server) handleOfflineParse(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.driveAuthorized(w, r, false) {
+		return
+	}
+	if r.Header.Get("X-U-Content-Encoding") != "wg" {
+		writeCodeError(w, 14000, "missing wg content encoding")
+		return
+	}
+	b, err := decodeOfflineBody(r)
+	if err != nil {
+		writeCodeError(w, 14000, "bad body")
+		return
+	}
+	magnet, _ := b["url"].(string)
+	if magnet == "" || !strings.Contains(strings.ToLower(magnet), "xt=") {
+		writeCodeError(w, 14000, "invalid magnet")
+		return
+	}
+	s.mu.Lock()
+	s.offlineParseCalls++
+	s.mu.Unlock()
+	token := "parse-token"
+	if tok, _ := b["token"].(string); tok == "" {
+		writeOK(w, map[string]any{"token": token, "finished": false, "files": []any{}}, map[string]any{"tq_gap": 10})
+		return
+	}
+	writeOK(w, map[string]any{
+		"token": token, "finished": true, "title": "movie.mkv", "total_size": 123456,
+		"files": []map[string]any{{"file_no": 0, "file_name": "movie.mkv", "size": 123456, "format_type": "video/x-matroska"}},
+	}, map[string]any{"tq_gap": 10})
+}
+
+// handleOfflineSubmit emulates /1/clouddrive/offline/download/submit. The
+// requested pdir_fid must be an existing folder (the BT folder); the cloud
+// creates a torrent sub-folder named after the torrent inside it holding the
+// real file, and returns {task_id, dir_fid, finished:true, files:[...]}. The
+// task is then completed by handleOfflineProgress.
+func (s *Server) handleOfflineSubmit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.driveAuthorized(w, r, false) {
+		return
+	}
+	if r.Header.Get("X-U-Content-Encoding") != "wg" {
+		writeCodeError(w, 14000, "missing wg content encoding")
+		return
+	}
+	b, err := decodeOfflineBody(r)
+	if err != nil {
+		writeCodeError(w, 14000, "bad body")
+		return
+	}
+	token, _ := b["token"].(string)
+	pdir, _ := b["pdir_fid"].(string)
+	if token != "parse-token" {
+		writeCodeError(w, 14000, "invalid token")
+		return
+	}
+	if pdir == "" {
+		writeCodeError(w, 14000, "missing pdir_fid")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	parent, ok := s.nodes[pdir]
+	if !ok || !parent.Dir {
+		writeCodeError(w, 14013, "parent not found")
+		return
+	}
+	s.offlineSubmitCalls++
+	// Create the torrent sub-folder + the real file inside it.
+	torrentDir := s.nextFIDLocked()
+	s.addNodeLocked(pdir, torrentDir, "movie.mkv", true, nil)
+	fileFID := s.nextFIDLocked()
+	fileData := []byte("real torrent payload")
+	s.addNodeLocked(torrentDir, fileFID, "movie.mkv", false, fileData)
+	s.offlineTaskID = "offline-task"
+	s.offlineTaskPoll = 0
+	writeOK(w, map[string]any{
+		"token": token, "task_id": s.offlineTaskID, "dir_fid": torrentDir, "finished": true,
+		"files": []map[string]any{{"file_no": 0, "file_name": "movie.mkv", "size": len(fileData), "format_type": "video/x-matroska"}},
+	}, nil)
+}
+
+// handleOfflineProgress emulates /1/clouddrive/offline/save_to/progress.
+func (s *Server) handleOfflineProgress(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.driveAuthorized(w, r, false) {
+		return
+	}
+	if _, err := decodeOfflineBody(r); err != nil {
+		writeCodeError(w, 14000, "bad body")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.offlineTaskPoll++
+	status, progress := 0, 0
+	if s.offlineTaskPoll >= 2 {
+		status, progress = 2, 1000
+	} else {
+		progress = 500
+	}
+	writeOK(w, map[string]any{
+		"list": []map[string]any{{"task_id": s.offlineTaskID, "status": status, "progress": progress, "pdir_fid": ""}},
+	}, nil)
 }
 
 func (s *Server) handleOSS(w http.ResponseWriter, r *http.Request) {

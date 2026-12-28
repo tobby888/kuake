@@ -994,6 +994,11 @@ func (c *Client) finishOfficialLoginWithProbe(ctx context.Context, cookies []nat
 	c.store.MergeHeader(header)
 	if modern {
 		c.nativeAuth = *nativeAuth
+		// The renderer only exports opaque kps_wg plus __kuus/__uus cookies.
+		// Recover the ticket/uid/member type in this process too; otherwise
+		// official-bridge sessions cannot refresh their short-lived cookies
+		// until the next NewClient reload.
+		c.recoverNativeAuthSecrets()
 		if c.store.Get("__kuus") == "" || c.store.Get("__uus") == "" {
 			return AccountInfo{}, &LoginError{Stage: LoginStageCookie, Err: errors.New("native __kuus/__uus cookies were not accepted by the local store")}
 		}
@@ -1008,6 +1013,7 @@ func (c *Client) finishOfficialLoginWithProbe(ctx context.Context, cookies []nat
 		var apiErr *APIError
 		if adoptedAuth && hasOriginalAuth && errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusForbidden && apiErr.Code == 14007 {
 			c.nativeAuth = originalAuth
+			c.recoverNativeAuthSecrets()
 			if retryErr := c.ValidateSession(ctx); retryErr == nil {
 				probeDiag += " retry=orig-ok"
 				err = nil

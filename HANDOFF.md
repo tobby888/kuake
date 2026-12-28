@@ -15,6 +15,7 @@
 - 真机发现并修复一处关键细节：`getUserBasicInfoByServiceTicket` 实际响应不含昵称时，native 兜底是 `夸父+uid末四位`，不是 uid 原值；`kps_wg` 与 `sign_wg` 都覆盖该昵称。
 - Drive `403/14007` 已解决：官方渲染器出网 URL 额外带 `bi/ch/la/nt/nw/pf/mt/ut`，独立 Go 已补齐；短时 `__kuus/__uus` 每次请求前重算。第二次真机扫码确认随机 UTDID 仍会触发 `32009 device limit`，改为只读发现并使用本机已注册 UTDID（`QUARKDAV_NATIVE_UTDID` 可覆盖，老 `qre…` 会话自动迁移并写回），member 与文件接口均通过。
 - 真实新会话最终验证（纯 Go，无新增官方进程）：递归列举 108 个目录/545 条/350 文件；12 个真实文件范围读取 12/12 成功；重建 `dist\quarkdav.exe serve --read-only` 的 WebDAV 根 PROPFIND 返回 207，递归与 `GET Range: bytes=0-31` 返回 206/32 字节。下载 CDN 只接受单独刷新的 `__kuus`，同时发 `__uus` 等完整 jar 会误判 auth expired；原生会话 CDN 请求已只附带 `__kuus`。真机只读实测，未对真实网盘做写入/改名/移动/删除。
+- TUI 持久化修复：`__kuus/__uus` 按官方主进程 `loopCheckUUS()` 的 30 秒周期重算，不再每个请求触发落盘；刷新状态、账号/票据/会员类型变更和并发写入均在同一临界区串行处理，首次请求会像官方 `queryAll()` 一样立即生成新值，下载 CDN 的 401/403/412 重试会强制刷新一次。保存错误保留底层 OS 原因。原子替换最多重试 5 次，失败时保留旧文件备份并恢复。检测到低完整性终端无法创建 `%APPDATA%\quarkdav` 临时文件时（Windows MIC Access Denied，不是 ACL 权限），默认会话路径回退到 `%TEMP%\Low\quarkdav\session.json`（可用 `QUARKDAV_SESSION_FALLBACK` 指定），首次可把现有只读会话复制到低完整性临时目录。Windows 上旧 native 会话也不再启用官方 Electron bridge，避免 TUI 启动等待官方客户端。
 - 详细证据、算法与剩余边界见 `docs/native-login-reverse.md`。下方第 1 节起为此前“依赖官方客户端桥”阶段的历史结论，保留作对照。
 
 ## 1. 当前结论

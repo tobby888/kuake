@@ -49,6 +49,14 @@ func (m *model) mouse(v tea.MouseMsg) tea.Cmd {
 	}
 	prev := m.lastClick
 	m.lastClick = rowClick{}
+	if m.fullName != nil {
+		switch v.Button {
+		case tea.MouseButtonWheelUp:
+			return m.activate("pgup")
+		case tea.MouseButtonWheelDown:
+			return m.activate("pgdown")
+		}
+	}
 	if v.Button != tea.MouseButtonLeft && v.Button != tea.MouseButtonWheelUp && v.Button != tea.MouseButtonWheelDown {
 		return nil
 	}
@@ -61,6 +69,14 @@ func (m *model) mouse(v tea.MouseMsg) tea.Cmd {
 			continue
 		}
 		if v.Button != tea.MouseButtonLeft {
+			if h.key == "shareRow" {
+				if v.Button == tea.MouseButtonWheelUp {
+					m.linkMoveCursor(-1)
+				} else {
+					m.linkMoveCursor(1)
+				}
+				return nil
+			}
 			if h.key == "row" || h.key == "track" {
 				if v.Button == tea.MouseButtonWheelUp {
 					m.scroll(-1)
@@ -71,6 +87,11 @@ func (m *model) mouse(v tea.MouseMsg) tea.Cmd {
 			return nil
 		}
 		switch h.key {
+		case "shareRow":
+			// Preview clicks only toggle the selection. The transfer requires
+			// the confirmation button or Enter, even on a double click.
+			m.links.cursor = h.index
+			return m.linkKey(" ")
 		case "row", "track":
 			if m.picker != nil {
 				m.picker.cursor = h.index

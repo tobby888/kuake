@@ -126,6 +126,9 @@ func (c *Client) uploadLocalFile(ctx context.Context, parentFID, fileName, local
 	if !info.Mode().IsRegular() {
 		return "", errors.New("upload source must be a regular file")
 	}
+	if c.IsOAuth() {
+		return c.uploadOAuth(ctx, parentFID, fileName, file, info, modTime, digest, progress)
+	}
 	size := info.Size()
 	if digest == nil {
 		digest, err = hashLocalFile(ctx, file)

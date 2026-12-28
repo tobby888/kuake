@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+func testPlayerPath(t *testing.T) string {
+	t.Helper()
+	return fakeMacBundle(t, t.TempDir(), "Infuse", "Infuse")
+}
+
 func fakeMacBundle(t *testing.T, dir, name, executable string) string {
 	t.Helper()
 	bundle := filepath.Join(dir, name+".app")

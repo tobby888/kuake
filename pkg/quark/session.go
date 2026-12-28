@@ -10,15 +10,16 @@ import (
 	"time"
 )
 
-// Session is the on-disk login state. Cookie contains Quark's live session
-// cookies and must be treated like a password.
+// Session holds either desktop/web cookies or an Open API authorization.
+// Both kinds of credentials must be treated like passwords.
 type Session struct {
-	Cookie   string    `json:"cookie"`
+	Cookie   string    `json:"cookie,omitempty"`
 	Nickname string    `json:"nickname,omitempty"`
 	SavedAt  time.Time `json:"saved_at"`
 	// NativeAuth is issued by the official desktop client alongside its
 	// __kuus/__uus cookies. It is secret session material just like Cookie.
-	NativeAuth *NativeAuth `json:"native_auth,omitempty"`
+	NativeAuth *NativeAuth   `json:"native_auth,omitempty"`
+	OAuth      *OAuthSession `json:"oauth,omitempty"`
 }
 
 // NativeAuth is the per-account material the official desktop renderer reads
@@ -71,6 +72,67 @@ func DefaultSessionPath() (string, error) {
 	return filepath.Join(dir, "quarkdav", "session.json"), nil
 }
 
+func sessionDirWritable(dir string) bool {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".session-write-probe-*.tmp")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+// ResolveSessionPath keeps the requested path when its directory is writable.
+// A low-integrity terminal (for example a sandboxed desktop runner) may inherit
+// read access to %APPDATA%\quarkdav but Windows mandatory integrity blocks
+// creating files there. In that case use a per-user low-integrity temp path so
+// cookie rotation remains persistent for the life of the sandbox session.
+// QUARKDAV_SESSION_FALLBACK can pin an explicit writable fallback path.
+func ResolveSessionPath(preferred string) string {
+	if preferred == "" {
+		return preferred
+	}
+	if sessionDirWritable(filepath.Dir(preferred)) {
+		return preferred
+	}
+	candidates := make([]string, 0, 4)
+	if explicit := strings.TrimSpace(os.Getenv("QUARKDAV_SESSION_FALLBACK")); explicit != "" {
+		candidates = append(candidates, explicit)
+	}
+	if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+		candidates = append(candidates, filepath.Join(local, "Temp", "Low", "quarkdav", "session.json"))
+	}
+	if temp := strings.TrimSpace(os.TempDir()); temp != "" {
+		candidates = append(candidates,
+			filepath.Join(temp, "Low", "quarkdav", "session.json"),
+			filepath.Join(temp, "quarkdav", "session.json"),
+		)
+	}
+	seen := make(map[string]bool, len(candidates))
+	for _, candidate := range candidates {
+		clean := filepath.Clean(candidate)
+		if seen[clean] || clean == preferred {
+			continue
+		}
+		seen[clean] = true
+		if sessionDirWritable(filepath.Dir(clean)) {
+			// Seed the sandbox-private fallback once from an existing readable
+			// session so switching terminals does not force another QR scan.
+			if _, err := os.Stat(clean); errors.Is(err, os.ErrNotExist) {
+				if data, readErr := os.ReadFile(preferred); readErr == nil {
+					_ = os.WriteFile(clean, data, 0o600)
+				}
+			}
+			return clean
+		}
+	}
+	return preferred
+}
+
 // SaveSession writes the current cookie store atomically with 0600 permissions.
 func SaveSession(path string, store *CookieStore, nickname string) error {
 	return SaveSessionWithNativeAuth(path, store, nickname, nil)
@@ -90,12 +152,43 @@ func SaveSessionWithNativeAuth(path string, store *CookieStore, nickname string,
 		copy := *native
 		savedNative = &copy
 	}
-	payload, err := json.MarshalIndent(Session{
+	return writeSession(path, Session{
 		Cookie:     store.Header(),
 		Nickname:   nickname,
-		SavedAt:    time.Now().UTC(),
 		NativeAuth: savedNative,
-	}, "", "  ")
+	})
+}
+
+// SaveSession persists the client's active credential type, including any
+// tokens rotated since the client was constructed.
+func (c *Client) SaveSession(path, nickname string) error {
+	if !c.IsOAuth() {
+		return SaveSessionWithNativeAuth(path, c.store, nickname, c.NativeAuth())
+	}
+	auth := c.oauth.snapshot()
+	if !auth.valid() {
+		return ErrAuthExpired
+	}
+	return writeSession(path, Session{Nickname: nickname, OAuth: &auth})
+}
+
+// SetSessionOnChange registers a callback for cookie or OAuth token rotation.
+func (c *Client) SetSessionOnChange(save func()) {
+	if !c.IsOAuth() {
+		c.store.SetOnChange(save)
+		return
+	}
+	c.oauth.mu.Lock()
+	c.oauth.onChange = save
+	c.oauth.mu.Unlock()
+}
+
+func writeSession(path string, session Session) error {
+	if path == "" {
+		return errors.New("empty session path")
+	}
+	session.SavedAt = time.Now().UTC()
+	payload, err := json.MarshalIndent(session, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -127,18 +220,43 @@ func SaveSessionWithNativeAuth(path string, store *CookieStore, nickname string,
 		return fmt.Errorf("close session: %w", err)
 	}
 	_ = os.Chmod(tmpName, 0o600)
-	if err := os.Rename(tmpName, path); err != nil {
-		// Windows can refuse to replace an existing file in some states. Retry
-		// once after removing the old file. The window is tiny and the file is
-		// only a local credential cache.
-		if removeErr := os.Remove(path); removeErr == nil || errors.Is(removeErr, os.ErrNotExist) {
-			if err2 := os.Rename(tmpName, path); err2 == nil {
-				return nil
-			}
-		}
+	if err := replaceSessionFile(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("replace session file: %w", err)
 	}
+	return nil
+}
+
+// replaceSessionFile atomically swaps the fully synced temporary file into
+// place. Windows virus scanners, indexers and backup agents can briefly open a
+// newly written credential file without delete sharing, so retry the rename
+// instead of misreporting a transient sharing violation as bad permissions.
+// If replacing in place still fails, move the old file aside first and restore
+// it when installing the new file fails; both files are in the same directory.
+func replaceSessionFile(tmpName, path string) error {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.Rename(tmpName, path); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(time.Duration(attempt+1) * 25 * time.Millisecond)
+	}
+	backup := fmt.Sprintf("%s.backup-%d", path, time.Now().UnixNano())
+	if err := os.Rename(path, backup); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			lastErr = err
+		}
+		return lastErr
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		if restoreErr := os.Rename(backup, path); restoreErr != nil {
+			return fmt.Errorf("%w (restore previous session: %v; preserved at %s)", err, restoreErr, backup)
+		}
+		return err
+	}
+	_ = os.Remove(backup)
 	return nil
 }
 
@@ -156,7 +274,11 @@ func LoadSession(path string) (*Session, error) {
 	if err := json.Unmarshal(payload, &s); err != nil {
 		return nil, fmt.Errorf("parse session file: %w", err)
 	}
-	if len(ParseCookieHeader(s.Cookie)) == 0 {
+	if s.OAuth != nil {
+		if !s.OAuth.valid() || s.Cookie != "" || s.NativeAuth != nil {
+			return nil, errors.New("invalid or mixed OAuth session")
+		}
+	} else if len(ParseCookieHeader(s.Cookie)) == 0 {
 		return nil, errors.New("session file contains no cookies")
 	}
 	return &s, nil

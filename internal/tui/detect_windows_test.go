@@ -34,6 +34,8 @@ func TestWindowsPlayerRegistry(t *testing.T) {
 	}
 	pot := makeExe("Media Tools 64", "PotPlayerMini64.exe")
 	pot32 := makeExe("Media Tools 32", "PotPlayerMini.exe")
+	portable := makeExe("Portable.exe", "PotPlayerMini64.exe")
+	localized := makeExe("İstanbul", "PotPlayerMini64.exe")
 	t.Setenv("QUARKDAV_TEST_POT_DIR", filepath.Dir(pot))
 	t.Setenv("PATH", filepath.Dir(pot)) // registry lookup must not fall back to PATH
 	videoLAN := makeExe("视频播放", "vlc.exe")
@@ -54,12 +56,16 @@ func TestWindowsPlayerRegistry(t *testing.T) {
 	}{
 		{"app paths with trailing space", potPlayer, []entry{{potApp, "", `"` + pot + `" `}}, pot},
 		{"app paths alternate field", potPlayer, []entry{{potApp, "Path", `"` + pot + `" `}}, pot},
+		{"app paths directory list", potPlayer, []entry{{potApp, "Path", `"` + filepath.Dir(gone) + `";"%QUARKDAV_TEST_POT_DIR%"`}}, pot},
+		{"app paths rejects relative and network directories", potPlayer, []entry{{potApp, "Path", `.;\\server\share;..`}}, ""},
 		{"expandable install path", potPlayer, []entry{{potApp, "", `"%QUARKDAV_TEST_POT_DIR%\PotPlayerMini64.exe"`}}, pot},
 		{"32 bit application", potPlayer, []entry{{appPaths + "PotPlayerMini.exe", "", pot32}}, pot32},
 		{"vendor program folder", potPlayer, []entry{{potInfo, "ProgramFolder", filepath.Dir(pot)}}, pot},
 		{"vendor program path", potPlayer, []entry{{potInfo, "ProgramPath", pot}}, pot},
 		{"missing app path falls back", potPlayer, []entry{{potApp, "", gone}, {potInfo, "ProgramPath", pot}}, pot},
 		{"quoted command with arguments", potPlayer, []entry{{potOpen, "", `"` + pot + `" "%1" /new`}}, pot},
+		{"exe directory in unquoted command", potPlayer, []entry{{potOpen, "", portable + ` "%1"`}}, portable},
+		{"unicode case mapping in unquoted command", potPlayer, []entry{{potOpen, "", localized + ` "%1"`}}, localized},
 		{"protocol command", potPlayer, []entry{{`Software\Classes\potplayer\shell\open\command`, "", pot + ` "%1"`}}, pot},
 		{"icon with index", potPlayer, []entry{{potSetup, "DisplayIcon", `"` + pot + `",0`}}, pot},
 		{"unquoted icon", potPlayer, []entry{{potSetup, "DisplayIcon", pot + ",-1"}}, pot},

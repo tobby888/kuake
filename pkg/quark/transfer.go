@@ -70,6 +70,26 @@ func downloadURLExpiring(rawURL string, now time.Time) bool {
 	return now.Unix() >= expireAt
 }
 
+// Open API links use the skill's five-minute margin. Applying the desktop
+// window to short-lived links could force a new signing call on every read.
+func (c *Client) downloadURLExpiring(rawURL string, now time.Time) bool {
+	if !c.IsOAuth() {
+		return downloadURLExpiring(rawURL, now)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return true
+	}
+	q := u.Query()
+	for _, key := range []string{"auth_key", "Expires", "expires"} {
+		stamp, _, _ := strings.Cut(q.Get(key), "-")
+		if sec, err := strconv.ParseInt(stamp, 10, 64); err == nil && sec > 0 {
+			return now.Add(5*time.Minute).Unix() >= sec
+		}
+	}
+	return false
+}
+
 func (c *Client) evictDownloadLink(fid string) {
 	c.dlMu.Lock()
 	delete(c.dlCache, fid)
@@ -106,7 +126,7 @@ func (c *Client) getDownloadLink(ctx context.Context, fid string) (downloadLink,
 			return downloadLink{}, err
 		}
 		c.dlMu.Lock()
-		if link, ok := c.dlCache[fid]; ok && !downloadURLExpiring(link.URL, time.Now()) {
+		if link, ok := c.dlCache[fid]; ok && !c.downloadURLExpiring(link.URL, time.Now()) {
 			c.dlMu.Unlock()
 			return link, nil
 		}
@@ -144,6 +164,20 @@ func (c *Client) getDownloadLink(ctx context.Context, fid string) (downloadLink,
 }
 
 func (c *Client) fetchDownloadLink(ctx context.Context, fid string) (downloadLink, error) {
+	if c.IsOAuth() {
+		var data struct {
+			URL  string          `json:"download_url"`
+			Size json.RawMessage `json:"size"`
+		}
+		if err := c.openAPI(ctx, http.MethodPost, oauthDownloadPath, nil, map[string]string{"fid": fid}, &data); err != nil {
+			return downloadLink{}, fmt.Errorf("request OAuth download URL: %w", err)
+		}
+		u, err := c.validateDataURL(data.URL)
+		if err != nil {
+			return downloadLink{}, errors.New("invalid OAuth download URL returned by Quark")
+		}
+		return downloadLink{URL: u.String(), Size: flexInt(data.Size)}, nil
+	}
 	// Official renderer getDownloadFileInfo() / updateDownloadUrl(): POST
 	// {"fids":[fid],"support_error_code":["41060"]}. support_error_code asks
 	// the server to surface copyright-restricted files as code 41060 instead
@@ -228,8 +262,12 @@ func (c *Client) PrepareDownload(ctx context.Context, fid string) error {
 // link until the official expiry rule (auth_key/Expires with a 1800 second
 // margin) says it is stale. The URL is a credential: redirect delivery hands
 // it to the WebDAV client in a Location header, so callers must never log it
-// or include it in error messages.
+// or include it in error messages. OAuth downloads require a private CDN
+// cookie and must be relayed through OpenReader.
 func (c *Client) ResolveDownloadURL(ctx context.Context, fid string) (string, error) {
+	if c.IsOAuth() {
+		return "", fmt.Errorf("%w: OAuth 下载请使用 relay 中转模式", ErrOAuthUnsupported)
+	}
 	link, err := c.getDownloadLink(ctx, fid)
 	if err != nil {
 		return "", err
@@ -323,6 +361,16 @@ func hostMayReceiveCookies(host string) bool {
 }
 
 func (c *Client) dataHeaders(req *http.Request, withCookies bool) {
+	if c.IsOAuth() {
+		// The Open API CDN expects its own cookie, never desktop cookies or
+		// WSG headers. Re-evaluate the destination on every redirect.
+		if withCookies && (req.URL.Scheme == "https" || (c.opts.AllowInsecure && isLoopbackHost(req.URL.Hostname()))) {
+			req.Header.Set("X-Agent-ID", oauthAgentID)
+			req.Header.Set("Cookie", c.oauthDownloadCookie())
+		}
+		return
+	}
+	req.Header.Set("Cache-Control", downloadNoStoreCacheControl)
 	if withCookies && c.profile.rendererHeaders {
 		// First-party renderer-style request: same browser envelope as
 		// setAPIHeaders, without the historical Origin/Referer pair.
@@ -332,14 +380,15 @@ func (c *Client) dataHeaders(req *http.Request, withCookies bool) {
 		req.Header.Set("Origin", "https://pan.quark.cn")
 		req.Header.Set("User-Agent", c.opts.UserAgent)
 	}
-	req.Header.Set("Cache-Control", downloadNoStoreCacheControl)
 	if withCookies {
 		cookie := c.store.Header()
-		if c.nativeAuth.Independent {
+		if c.nativeAuth.Complete() {
 			// The download CDN callback accepts the native __kuus token but
 			// rejects the multi-cookie renderer jar: sending __uus/ctoken or
 			// the web fallback cookies alongside it yields "auth expired".
-			// Match the PC downloader and send only __kuus on native sessions.
+			// Match the PC downloader and send only __kuus for every native
+			// session, including sessions exported from the official client
+			// (which have no Independent marker).
 			cookie = ""
 			if kuus := c.store.Get("__kuus"); kuus != "" {
 				cookie = "__kuus=" + kuus
@@ -586,6 +635,13 @@ func (c *Client) openDownloadRange(ctx context.Context, fid string, offset, size
 			case http.StatusUnauthorized, http.StatusForbidden, http.StatusPreconditionFailed:
 				code := readCDNErrorCode(resp)
 				c.rejectDownloadLink(fid, link.URL)
+				// The renderer's 30-second loop can be just behind a request
+				// that the CDN callback rejects as auth-expired. Rotate the
+				// native __kuus now so the retry does not resend the rejected
+				// value for another 400 ms attempt.
+				if c.nativeAuth.UID != "" && c.nativeAuth.ServiceTicket != "" {
+					c.forceRefreshNativeCookies(time.Now())
+				}
 				lastErr = &cdnHTTPError{StatusCode: resp.StatusCode, Code: code}
 				retry = true
 			case http.StatusNotFound:

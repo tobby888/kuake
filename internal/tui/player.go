@@ -114,6 +114,7 @@ type videoBuffer struct {
 	total      atomic.Int64
 	server     *server
 	item       quark.FileItem
+	player     int
 	file, addr string
 	cancel     context.CancelFunc
 }
@@ -123,13 +124,18 @@ type bufferReady struct {
 	err    error
 }
 
+func usesVideoCache(id int) bool {
+	return (runtime.GOOS == "windows" || id == infuse) && slices.Contains(localPlayers, id)
+}
+
 func (m *model) play(item quark.FileItem, addr string) tea.Cmd {
 	file := m.playerFile(m.player)
 	if m.scanning && file == "" {
 		m.say("正在检测播放器，请稍后再试", false)
 		return nil
 	}
-	if m.player != infuse || m.options.DisablePrefetch || item.Size <= 0 || !dav.IsVideo(item.FileName) || resolvePlayerPath(infuse, file) == "" {
+	if !usesVideoCache(m.player) || m.options.DisablePrefetch || item.Size <= 0 || !dav.IsVideo(item.FileName) ||
+		m.server.fs == nil || resolvePlayerPath(m.player, file) == "" {
 		return launchPlayer(m.player, file, addr)
 	}
 	m.cancelStaleBuffer()
@@ -137,7 +143,7 @@ func (m *model) play(item quark.FileItem, addr string) tea.Cmd {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	b := &videoBuffer{server: m.server, item: item, file: file, addr: addr, cancel: cancel}
+	b := &videoBuffer{server: m.server, item: item, player: m.player, file: file, addr: addr, cancel: cancel}
 	m.startMeter(&b.meter)
 	m.buffer = b
 	m.say("", false)
@@ -166,7 +172,7 @@ func (m *model) cancelStaleBuffer() {
 	}
 	item, ok := m.browser.selected()
 	if !ok || item.FID != b.item.FID || m.browser.loading != nil || m.server != b.server ||
-		m.player != infuse || m.playerFile(infuse) != b.file || m.confirmQuit || m.ctx.Err() != nil {
+		m.player != b.player || m.playerFile(b.player) != b.file || m.confirmQuit || m.ctx.Err() != nil {
 		m.cancelBuffer()
 	}
 }
@@ -178,13 +184,13 @@ func (m *model) finishBuffer(v bufferReady) tea.Cmd {
 	}
 	m.cancelBuffer()
 	// A missing or full temp volume still allows direct WebDAV streaming.
-	// Keep reporting upstream failures instead of retrying them in Infuse.
+	// Report upstream failures before opening the player.
 	var local *os.PathError
 	if v.err != nil && !errors.As(v.err, &local) {
-		m.say("预缓存失败，"+reason(v.err), true)
+		m.downloadFailed("预缓存失败，", v.err)
 		return nil
 	}
-	return launchPlayer(infuse, v.buffer.file, v.buffer.addr)
+	return launchPlayer(v.buffer.player, v.buffer.file, v.buffer.addr)
 }
 
 func launchPlayer(id int, file, addr string) tea.Cmd {
@@ -289,6 +295,9 @@ func (m *model) exportPlaylist(open bool) tea.Cmd {
 	dir := filepath.Join(filepath.Dir(m.session), "playlists")
 	if open {
 		dir = os.TempDir()
+		if s.fs != nil {
+			dir = s.fs.TempDir()
+		}
 	}
 	localDir, err := filepath.Abs(dir)
 	if err != nil {

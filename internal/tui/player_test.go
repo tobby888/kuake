@@ -33,6 +33,19 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func capturedPlayerArg(t *testing.T, capture string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(capture); err == nil && len(data) > 0 {
+			return string(data)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("player did not receive an isolated argument and clean environment")
+	return ""
+}
+
 func TestPlayerLaunchAndImport(t *testing.T) {
 	m, _ := uiFixture(t)
 	exe, err := os.Executable()
@@ -58,19 +71,7 @@ func TestPlayerLaunchAndImport(t *testing.T) {
 		if m.failed {
 			t.Fatal(m.notice)
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		var arg string
-		for time.Now().Before(deadline) {
-			data, err := os.ReadFile(capture)
-			if err == nil && len(data) > 0 {
-				arg = string(data)
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		if arg == "" {
-			t.Fatal("player did not receive an isolated argument and clean environment")
-		}
+		arg := capturedPlayerArg(t, capture)
 		if key == "p" && arg != mediaURL {
 			t.Fatalf("invalid media URL %q", arg)
 		}

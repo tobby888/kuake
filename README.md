@@ -2,7 +2,28 @@
 
 用 Go 编写的夸克网盘终端客户端和 WebDAV 网关。打开程序即可浏览网盘、上传、下载或新建目录。需要播放时，在本机启动只读 WebDAV，连接 PotPlayer、Infuse、VLC 或 mpv。原来的命令行挂载方式仍可使用。
 
-> 这是基于客户端与网页端实际请求还原出的**非官方**实现，与夸克官方无关。夸克没有公开承诺这些私有接口的稳定性；接口变更时可能需要更新本项目的协议层。登录 Cookie 等同于账号凭证，请只保存在本机可信环境。
+> quarkdav 是**非官方**客户端。OAuth 通道参考夸克网盘官方 Skill 1.0.26，Cookie 通道使用桌面端和网页端接口。请将会话文件、令牌和 Cookie 当作账号密码保管。
+
+## 选择登录通道
+
+在「1 账号」按 `o` 使用 **官方 Skill OAuth**，在浏览器确认账号和文件授权范围。程序每两秒查询授权进度，默认等待一分钟。没有自动打开浏览器时，按 `c` 复制授权链接。已经确认授权但没有自动返回时，按 `m` 粘贴一次性授权码或含 `code` 的回调地址。按 `Esc` 可取消等待。无需安装 Node.js 或运行 Skill 脚本。
+
+在「1 账号」按 `c` 导入 **Cookie**，也可以用原有扫码方式建立 Cookie 会话。当前通道显示在账号名旁。切换前请先停止 WebDAV 并等待传输完成。程序只在新登录校验通过后替换所选会话文件，不会在授权失败或缺少功能时自动改用另一套凭据。
+
+| 操作 | 官方 Skill OAuth | Cookie / 扫码 |
+| --- | --- | --- |
+| 浏览、上传新文件、新建目录、移动和改名 | 仅限授权范围 | 按当前账号权限 |
+| 播放、视频预缓存、下载 | 需要开放平台允许下载该文件，受文件大小限制 | 按当前账号权限 |
+| WebDAV 映射与分段读取 | 使用 `relay` 中转 | 支持 `relay`，符合局域网限制时可选 `302` |
+| 解析和转存分享链接 | 支持 | 支持 |
+| 创建带提取码的 7 天私密分享 | 文件页按 `s`，确认后创建 | 请用 OAuth 登录 |
+| WebDAV 删除、覆盖已有目标、磁力链接保存 | 请切换到 Cookie 登录 | 支持 |
+
+TUI 启动的 WebDAV 保持只读。需要上传新文件、改名或移动时，使用命令行 `serve`。OAuth 通道会在删除或覆盖前返回 HTTP 403。需要这些操作时，请先停止服务，在账号页按 `c` 导入 Cookie 后重新启动。
+
+**OAuth 视频预缓存为 0，提示文件大小受限（23018）**
+
+夸克会先检查整个文件的大小，再决定是否提供下载地址。减小预缓存或分段大小无法解决这个限制。文件页出现提示时，按 `Esc` 可保留 OAuth 和当前 WebDAV 服务。按 `c` 导入 Cookie 或按 `s` 扫码会先停止 WebDAV，登录成功后再选择视频播放。其他页面可用 `3` → `s` 停止运行中的服务，再按 `1` → `c` 导入 Cookie。程序不会自动切换登录通道。
 
 ## 独立原生扫码登录（不启动官方客户端）
 
@@ -29,10 +50,11 @@ Copy-Item .\dist\quarkdav.exe "$env:TEMP\quarkdav.exe" -Force
 
 | 页面 | 常用操作 |
 | --- | --- |
-| `1 账号` | 首次使用按 `Enter` 扫码，用夸克 App 确认。窗口较小时按 `o` 打开临时二维码图片。也可按 `c` 粘贴 Cookie。已有会话会自动校验，按 `s` 可重新扫码。 |
+| `1 账号` | `o` 浏览器 OAuth，`m` 输入授权码，`c` 导入 Cookie，`Enter` 首次扫码，`s` 重新扫码，`r` 读取已保存的会话。扫码等待期间按 `o` 可打开二维码图片。 |
 | `2 文件` | `↑↓` 选中，`Enter` 打开或播放，`←` 返回，`v` 切换仅视频，`/` 按文件名筛选，`Esc` 清除筛选，`r` 刷新，`n` 新建目录。支持 Home、End 和翻页键。 |
 | `3 服务` | 默认仅本机。用 `t` 改端口，`h` 切换本机或具体局域网 IPv4，`u` 和 `p` 设置 WebDAV 用户名和密码。按 `Enter` 启动，`s` 停止。 |
 | `4 播放器` | 用 `← →` 选择本机播放器，`r` 重新检测，`e` 指定程序或安装目录，`c` 复制服务地址。服务运行时按 `Enter` 返回文件页。 |
+| `5 转存` | 按 `s` 粘贴夸克分享链接，空格切换勾选，按 `Enter` 转存到文件页当前目录。使用 Cookie 登录后，可按 `m` 粘贴磁力链接，核对文件列表后按 `Enter` 转存到网盘的 BT 文件夹。 |
 
 按数字键或 `Tab` 切换页面，`q` 退出。运行服务或传输文件时，按 `q` 后需再按 `y` 确认。按 `Ctrl+C` 直接退出。服务地址、WebDAV 密码和播放器设置仅在本次运行有效。
 
@@ -52,7 +74,9 @@ Copy-Item .\dist\quarkdav.exe "$env:TEMP\quarkdav.exe" -Force
 
 **本机播放** 在文件页选中视频，按 `Enter`、`p` 或双击。若 WebDAV 尚未运行，请核对片名、播放器和监听范围，按 `Enter` 启动并播放，或按 `Esc` 返回。也可在第 3 页单独启动服务，在第 4 页更换播放器。播放期间请保持终端和服务运行。
 
-**选集与列表** 文件名中的数字按数值排序，第 2 集排在第 10 集前。按 `v` 隐藏当前目录中的文件夹、音频、字幕和其他文件，可叠加 `/` 关键词筛选。刷新会保留筛选和当前选中项。长片名优先保留首尾，宽屏右侧显示文件详情与播放入口。
+**查看长名称** 在网盘或本机列表中，单击或用方向键选中文件、文件夹。空间不足时列表会先收起修改时间和大小列，长名称会在列表下方或右侧详情栏自动换行。按 `f` 或点击「全名」查看完整名称，超出一屏时用方向键、`PgUp` / `PgDn` 或滚轮翻页，按 `Esc` 返回。上传确认页也支持 `f`，选择下载位置时可点击「保存」旁的文件名查看全名。
+
+**选集与列表** 文件名中的数字按数值排序，第 2 集排在第 10 集前。按 `v` 隐藏当前目录中的文件夹、音频、字幕和其他文件，可叠加 `/` 关键词筛选。刷新会保留筛选和当前选中项。宽屏右侧显示文件详情与播放入口。
 
 - `c` 复制当前文件的 WebDAV 地址。
 - `a` 用 PotPlayer、VLC 或 mpv 打开当前列表。相同内容复用同一份临时 M3U8，停止服务时清理。使用 Infuse 时此键打开连接指南。
@@ -63,8 +87,10 @@ Copy-Item .\dist\quarkdav.exe "$env:TEMP\quarkdav.exe" -Force
 - **Infuse** 在同一可信网络内，先在第 3 页停止已有服务，按 `h` 选择电脑在此局域网的 IP，设置专用用户名和密码再启动。在手机或 Apple TV 的 [Infuse 添加文件或共享](https://support.firecore.com/hc/en-us/articles/215090977-Streaming-From-a-Mac-PC-or-NAS)，选择 WebDAV，填写第 4 页的主机、端口与路径以及刚设置的账号密码，保存后可收藏媒体目录。跨设备不能填写 `127.0.0.1`。在安装 Infuse 的 Mac 上也可用 `p` 调用 [Infuse 播放接口](https://support.firecore.com/hc/en-us/articles/215090997-API-for-Third-Party-Apps-Services)。
 - **VLC 和 mpv** 可以通过 PATH 或自定义路径直接调用。需要认证时，请在播放器内登录，或改用支持 WebDAV 认证的客户端。
 
-**Infuse 滚动缓存** 在 Mac 终端启动 Infuse 时，最多先缓存 8 MiB。按 `x` 可取消。直接从 Infuse 的 WebDAV 目录打开时，片头数据一到就开始返回。临时目录无法写入时可回退到直接中转。
+**视频滚动缓存** 在 Windows 文件页用 PotPlayer、VLC 或 mpv 播放视频，或在 Mac 上用 Infuse 播放时，程序会先缓存最多 8 MiB，再打开所选播放器。按 `x` 可取消。切换影片或播放器后，旧任务完成时不会再启动播放器。
 
+- 直接打开 WebDAV 地址或导入 M3U8 时，播放器可以立即读取片头。Windows 服务收到带 PotPlayer、VLC、LibVLC 或 mpv 标识的视频播放请求时会启动滚动缓存。各平台的 WebDAV 服务也能识别 Infuse。通用 HTTP 客户端可以复用已有缓存，但不会主动创建滚动缓存。
+- Windows 默认使用系统临时目录。目录不可写时会尝试其下的 `Low\quarkdav` 和 `%LOCALAPPDATA%\Temp\Low\quarkdav`。缓存文件随句柄关闭自动删除。临时目录仍不可用时，视频可以直接中转。
 - 播放器读过片头后，前方按约 60 秒估算，最多 64 MiB。时长未知时按文件大小的 10% 估算，最多 32 MiB。后方只保留已下载的最多 16 MiB。拖动后优先读取目标位置，不再主动下载跳过的部分。
 - 只为一部视频保留滚动缓存。闲置约 2 分钟、换片或停止服务时释放。文件、服务和播放器页底栏显示中转速度与视频缓存大小。点击「清除缓存」或按 `b` 可立即清除，不影响网盘内容和已下载文件。
 - WebDAV 看到的是播放器的读取位置，可能领先于当前画面。高码率、网络抖动或大幅回拖时仍可能等待。若希望关闭下载预取和视频磁盘缓存，可使用 `tui --no-prefetch` 或 `serve --no-prefetch`。
@@ -77,7 +103,7 @@ TUI 的 WebDAV 始终为只读中转。局域网 HTTP 没有传输加密，只�
 - **macOS 桌面身份**：Mac 上使用官方 macOS 7.7.5.841 同款的 `QuarkPC` / `QuarkCloudDrivePC` User-Agent、`qk_clouddrive` / `fr=mac` / `sys=darwin` 参数；选择 `official` 时取真实 `__trace_id__` 并生成 `client_id=640` / `platform=mac` 二维码。Linux 等未适配桌面桥的系统保留历史协议。
 - **Windows 桌面身份**：Windows 默认使用官方 7.7.5.1119 主渲染器捕获的 `Chrome/144.0.0.0 ... QuarkPC/7.7.5.1119 quark-cloud-drive/2.5.40`（无 Channel 后缀）、`pr=ucpro` / `fr=win` / `sys=win32` / `ve=7.7.5.1119`、完整 `uc_param_str` 和设备厂商名，二维码为 `8_iWD15` / `client_id=533` / `platform=win`。独立 WSG 登录已由真实手机扫码完成，文件列表、递归枚举与范围下载已实测通过；下载 CDN 对原生会话只发送刷新的 `__kuus`，Drive 的 `ut` 使用可发现的已注册设备 UTDID。旧 `Channel/pckk_other_ch` + `fr=pc` + `client_id=532` 仍可通过 `PlatformWindows`（Go 调用方）或公开回退保留。
 - **Cookie 导入**：`login --cookie` 或环境变量 `QUARK_COOKIE`，适合已经有浏览器登录态的场景。
-- **会话持久化**：默认保存到用户配置目录的 `quarkdav/session.json`，原子写入；服务运行中 Cookie 发生轮换时自动回写。
+- **会话持久化** 默认保存到用户配置目录的 `quarkdav/session.json`，每份文件只保存一种凭据。令牌或 Cookie 轮换后自动回写。
 - **WebDAV**：`PROPFIND`、`GET`、`HEAD`、`Range`、`MKCOL`、`PUT`（新建与同名覆盖）、`DELETE`、`MOVE`、`COPY`、`LOCK`/`UNLOCK`、`OPTIONS`。
 - **上传**：先算整文件 MD5/SHA1，支持夸克秒传；未命中秒传时走 OSS 分片直传。整个 PUT 先落到本地临时文件并确认完整接收，成功上传后才向 WebDAV 客户端返回成功。
 - **安全覆盖**：同名覆盖先把旧条目改成隐藏备份名，新内容上传失败时恢复旧文件名与内容；服务内部写操作串行化。
@@ -97,7 +123,7 @@ go vet ./...
 go build -trimpath -ldflags "-s -w" -o dist\quarkdav.exe ./cmd/quarkdav
 ```
 
-已重新构建的 Windows 程序位于 [dist/quarkdav.exe](dist/quarkdav.exe)（13,325,824 字节，SHA-256 `38acb30a62a16b31c6c897baa5e634a9d92d3f481a41563ce6e1c464474c67e4`）。
+Windows 程序位于 [dist/quarkdav.exe](dist/quarkdav.exe)。如需核对本次构建的 SHA-256，可运行 `Get-FileHash .\dist\quarkdav.exe`。
 
 macOS（Apple Silicon）：
 
@@ -113,6 +139,26 @@ go build -trimpath -ldflags "-s -w" -o dist/quarkdav-darwin-arm64 ./cmd/quarkdav
 ## 命令行快速开始
 
 ### 1. 登录
+
+使用官方 Skill OAuth 并验证会话
+
+```powershell
+.\dist\quarkdav.exe login --oauth
+.\dist\quarkdav.exe whoami
+.\dist\quarkdav.exe serve --download-mode relay
+```
+
+只显示授权地址时用 `login --oauth --no-browser`。手动补交授权码时用 `login --oauth-code`，再按提示输入，不要将授权码写入命令行。浏览器授权等待时间可用 `--timeout 2m` 调整。
+
+如果想保留两套会话，可分别指定 `--session`。以下命令把 OAuth 会话单独存放，保留默认路径的 Cookie 会话。已设置的 `QUARK_COOKIE` 优先于文件，使用 OAuth 会话前请先清除此环境变量。
+
+```powershell
+$oauthSession = Join-Path $env:APPDATA 'quarkdav\oauth.session.json'
+.\dist\quarkdav.exe login --oauth --session $oauthSession
+.\dist\quarkdav.exe tui --session $oauthSession
+```
+
+使用原有扫码登录
 
 ```powershell
 .\dist\quarkdav.exe login
@@ -157,7 +203,7 @@ Mac 默认会话和二维码临时图片位于 `~/Library/Application Support/qu
 .\dist\quarkdav.exe serve
 ```
 
-默认监听 `127.0.0.1:8080`，仅本机回环地址可访问，此时不启用 Basic Auth。启动前会先用最小列表请求校验会话，失效时提示重新运行 `quarkdav login`。
+默认监听 `127.0.0.1:8080`，仅本机回环地址可访问，此时不启用 Basic Auth。启动前，OAuth 通道核对授权账号，Cookie 通道请求最小文件列表。重新授权时请使用原通道对应的登录命令。
 
 需要密码或局域网访问时：
 
@@ -175,11 +221,11 @@ $env:QUARKDAV_PASSWORD = '换成你自己的强密码'
 | `--user` / `--password` | 空 | WebDAV Basic Auth 凭据；两者必须同时设置。推荐用环境变量 `QUARKDAV_USER` / `QUARKDAV_PASSWORD`，避免密码出现在进程参数里 |
 | `--session` | 用户配置目录 `quarkdav/session.json` | 登录会话文件路径 |
 | `--read-only` | 关闭 | 只读模式。`PUT`、`MKCOL`、`DELETE`、`MOVE`、`COPY`、`LOCK`、`UNLOCK`、`PROPPATCH` 等写方法统一返回 `403` |
-| `--temp-dir` | 系统临时目录 | 上传暂存和视频预缓存目录，程序会以 `0700` 权限创建 |
+| `--temp-dir` | 系统临时目录 | 上传暂存和视频缓存目录。显式指定时只使用该目录，Windows 权限由目录 ACL 决定 |
 | `--quiet` | 关闭 | 不输出访问日志和内部错误日志 |
 | `--download-mode` | `relay` | 回环仅支持中转。`redirect` 仅在 CLI 显式绑定带认证的私网 IP 时可选 |
 | `--segment-mib` | `4` | 每个下载请求的分段上限，取值 1 到 32。也可用于 `tui` |
-| `--no-prefetch` | 关闭 | 禁用下载预取和 Infuse 滚动缓存。也可用于 `tui` |
+| `--no-prefetch` | 关闭 | 禁用下载预取、视频启播预缓存和滚动缓存。也可用于 `tui` |
 
 环境变量 `QUARK_COOKIE` 若存在，会**优先于**会话文件，适合临时覆盖；从该环境变量启动时不会把临时 Cookie 写回磁盘。正常从会话文件启动时，服务运行中 Cookie 轮换（例如 `__puus` 更新）会自动保存。
 
@@ -234,7 +280,7 @@ curl.exe -u alice:secret -X DELETE http://127.0.0.1:8080/docs/renamed.bin
 - `GET`、`HEAD`、`Range` 由 `x/net/webdav` 的 `ServeContent` 驱动 `DownloadReader`。未命中片头缓存的部分通过新的 Range 请求定位。
 - 下载逻辑按官方桌面客户端 **7.7.5.1119** 复现：默认 User-Agent 带融合窗口后缀 `quark-cloud-drive/2.5.40 Channel/pckk_other_ch`；`POST /1/clouddrive/file/download` 发送 `support_error_code: ["41060"]`；发送 `fids` 后取 `data[0].download_url`。实测不带该桌面后缀（例如普通 Chrome UA 或只有 `QuarkPC/7.7.5.1119`）请求 6 GB 文件会得到 HTTP 400 / `code=23018 download file size limit`，带后缀即返回链接。
 - CDN Range 请求携带账号 Cookie 和官方 `Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0`，使用闭区间 `Range: bytes=start-end`，只接受 200/206。实测不带 Cookie 的 CDN 请求返回 412（Tengine）。
-- 默认 4 MiB 一段。WebDAV 视频跳转到非零位置时，前 4 MiB 按每段最多 2 MiB 读取，可提前接收后两段数据，按顺序交给播放器。每段预读缓冲上限 1 MiB，每个视频流另外复用最多 1 MiB 空闲缓冲。快速跳转可能消耗少量未播放的流量。普通下载仍只预开下一段。中断时从首个未交付字节继续，打开和恢复共用每段 3 次尝试预算。除 Infuse 滚动缓存外，预取受请求区间限制，例如 `bytes=0-1` 仅向支持 Range 的 CDN 请求两个字节。
+- 默认 4 MiB 一段。WebDAV 视频跳转到非零位置时，前 4 MiB 按每段最多 2 MiB 读取，可提前接收后两段数据，按顺序交给播放器。每段预读缓冲上限 1 MiB，每个视频流另外复用最多 1 MiB 空闲缓冲。快速跳转可能消耗少量未播放的流量。普通下载仍只预开下一段。中断时从首个未交付字节继续，打开和恢复共用每段 3 次尝试预算。除视频滚动缓存外，预取受请求区间限制，例如 `bytes=0-1` 仅向支持 Range 的 CDN 请求两个字节。
 - 签名 URL 最多缓存 1024 项，不按固定 TTL 过期，而是复现官方 `checkDownloadUrlExpired()`：取 `auth_key=<数字>`（否则 `Expires=<数字>`），距该时间不足 1800 秒即视为过期；两个字段都不是数字时不会主动刷新，只依赖 CDN 拒绝后刷新。CDN 返回 401/403/412 时逐出缓存并重新请求 `/file/download`；网络错误、5xx 和上述认证类状态按官方 `retryThrow(fn, 2, 400)` 最多尝试 3 次（间隔 400ms）。404 映射为不存在；416 在越过已知文件尾部时当作 EOF。
 - 非成功 CDN 响应若 `Content-Type` 为 `application/xml`，只提取 `<Code>`；否则只报告 HTTP 状态与状态文本，不把响应体写入错误或日志。`code` 23018/38001/41060/25004 映射为 `ErrDownloadUnsupported`，并附带官方错误表的提示（如 `文件不支持下载`、`版权文件不支持下载`、`文件总大小超限`）。
 - 中转模式下，HEAD、PROPFIND、304 和无效 Range 不申请下载链接。GET 首字节前失败时，拒绝下载返回 403，上游失败返回 502，缺失返回 404，限流返回 429。HEAD 成功仅表明元数据可读。
@@ -291,7 +337,7 @@ pkg/quark/                    夸克私有 API SDK（可独立导入）
 internal/dav/                 x/net/webdav 适配层
   fs.go                       FileSystem：Stat/Mkdir/Rename/RemoveAll/OpenFile
   handles.go                  目录句柄、远程下载文件、临时文件上传与覆盖恢复
-  prebuffer.go                Infuse 启播预缓存与 WebDAV 范围复用
+  prebuffer.go                视频启播预缓存与 WebDAV 范围复用
   video_window.go             滚动窗口、并发分块下载与过期块清理
   video_duration.go           解析 MKV 和 MP4 片头时长
   handler.go                  Basic Auth、PUT 完整性跟踪、GET/HEAD 下载错误响应层、只读拦截、访问日志
@@ -311,6 +357,7 @@ go vet ./...
 测试覆盖：
 
 - TUI 模拟扫码和 Cookie 登录、会话复用、目录浏览、筛选、新建、传输冲突与取消、校验失败清理、只读 WebDAV 和 M3U8 特殊字符。
+- Windows 上测试 PotPlayer、VLC 和 mpv 的启动参数、切换播放器取消旧任务、视频缓存复用、中文长路径和播放列表占用后的清理。自动化测试使用替身进程，另用本机 PotPlayer 和 FFmpeg 读取过本地模拟网盘中的无声视频。
 - 模拟 6 GiB 和 12 GiB 大文件的精确 Range、预取取消、短读恢复、并发取链、媒体库探测、分片并发与失败重试。
 - Cookie 解析、合并、删除/过期、回调；文件名解码/校验；错误映射；UUID 与 URL 安全辅助函数。
 - 扫码登录：未扫码 → 已扫码 → 确认、过期自动换码、手机取消、302 多跳 Cookie 合并、flush/list 下发 `__puus`、会话读写；分别验证原 Windows/web profile 与 macOS desktop profile 的 CAS `client_id`、二维码路径/参数、UA、Drive 公共 query 和账号补充请求。
@@ -320,7 +367,7 @@ go vet ./...
 - HTTP WebDAV 集成：Basic Auth、PROPFIND、GET/HEAD/Range、下载链接被拒（23018 → 403 带官方提示）、CDN 首字节前失败（→ 502 而非 206 0 字节）、错误日志与访问日志状态一致、MKCOL、PUT 新建/覆盖/空文件、上游失败 502 与恢复、截断 PUT 不发布、MOVE/COPY/DELETE、LOCK/UNLOCK、只读拒绝。
 - 下载交付模式：CLI 模式解析、302 响应（GET/HEAD/Range、缓存链接复用、不访问 CDN、日志不泄露签名 URL）、跟随 302 后带 Cookie 直连 CDN、未认证请求不取链、目录/空文件/缺失路径保持原语义、取链失败的状态映射、`relay` 模式仍由服务器转发正文。
 
-**验证范围** 传输、WebDAV 和公开登录 profile 的完整跳转流程使用本地模拟网盘、CDN、OSS 与 CAS 验证；未在真实账号或播放器设备上测量吞吐与兼容性。macOS 适配另外实测了真实公开 CAS 的取码/等待、无凭证 Drive 的预期 401，以及隔离官方 native 桥的取码、高层 QR 登录入口待确认状态、断线重连和清理。用户真实手机实测公开 CAS 能确认但换票后 Drive 返回 HTTP 401 / 31001；native 桥随后走通手机确认、读取现代 Cookie 并进入 Go Drive 校验。第六轮误把主进程专用的 `guid` 头加到渲染器式请求，第八轮真机得到具体 `HTTP 403 / 14007 [parms forbid]` 后已对照渲染器代码撤回该头，并按当前官方 `sortableList()` 补齐列表查询参数。第八轮撤回 `guid` 并补全官方排序参数后，第九轮真机完成确认并下发 Cookie，先遇到本机 TCP `EADDRNOTAVAIL`（已先关闭官方临时实例并加入幂等 GET 有界退避），随后得到真实 `HTTP 403 / 14007 [parms forbid]`。第十轮用隔离官方 guest 的 CDP 网络事件捕获实际线上请求：UA 不带 Channel 后缀、含 Chromium client hints/Fetch Metadata/Accept-Language、不发 Origin/Referer、Cookie 仅域匹配的 `__kuus`/`__uus`，并保留 axios 原始 `_sort` 分隔符；Go 已逐项对齐，并增加登录时渲染器 XHR A/B 诊断。第十轮真机显示官方渲染器 XHR 已回 HTTP 200，而 Go 仍 403 / 14007，且捕获到 Go 仍缺少的两个 Chromium 自动头 `accept-encoding` 与 `priority`。第十一轮已补齐并支持 gzip/deflate/zstd 响应解码（Brotli 时 GET 有界回退），同时把登录时官方 XHR 探针改为按 native 解密后报告真实业务码/响应类别。第十一轮真机诊断给出 `rendererCompare[goenc=http200/len=10502/enc=none/ct=json/ce=gzip/code=0 ... axraw=... code=0 ...]`：官方 Chromium 请求在相同 Cookie/X-U/查询参数下已确认业务 `code=0`，Go 仍 403/14007，剩余差异锁定为 TLS/HTTP2 传输指纹。第十二轮默认 macOS 生产第一方 HTTPS 请求改走 Chromium 指纹传输（Chrome_131 近似官方 Chrome 130，匹配头顺序与 HTTP/2 设置），非生产/自定义 Transport 回退 Go。第十二轮股票 Chrome_131 profile 真机仍 403/14007；第十三轮用回环 CONNECT 代理抓取官方 Electron 的 ClientHello，发现其扩展集合与股票 Chrome_131 不同（无 certificate compression/ML-KEM，ALPN 顺序 http/1.1→h2），已重建自定义 Electron Chrome130 profile，并捕获成功官方探针的真实 Cookie/X-U/UA 安全采用。第十三轮真机 `compare[ck=match xu=diff ua=match]` 证明头值均已对齐，继续抓官方 HTTP/2 帧发现其 HEADERS priority 为 Exclusive=true/StreamDep=0/Weight=219，而 tls-client 默认 255；第十四轮已显式匹配 HEADERS priority Weight=219，并强制每个 API 请求使用新连接的首流以固定该指纹，同时在探针前清缓存。第十四轮真机仍失败；第十五轮 HPACK 解码官方 HTTP/2 HEADERS 后发现 Chromium 请求头序并非字母序（GET 为 sec-ch-ua-platform→user-agent→accept→sec-ch-ua→…→accept-encoding→accept-language→cookie→priority，POST 另在固定位置插入 content-length/content-type），已按抓包精确重排。第十五轮仍 14007；第十六轮探针强制禁用缓存/Service Worker，只信任 `cache=none` 的真实 code=0，并在采用捕获 X-U 仍失败时回退原始 native `getUserInfo` 三字段重试。第十六轮真机仍失败（cache=none、原始头回退也 14007）。第十七轮改为严格遵守官方客户端逻辑：macOS 生产第一方 JSON API（含 Go `ValidateSession`）直接由官方 Electron 渲染器通过 XHR 执行；扫码确认后保留已登录隔离实例作为 Client 的浏览器 transport，保存会话则在后台懒启动临时官方实例并注入 Cookie/X-U。Go 仍负责查询构造、响应解析与列表结构校验，但线上请求由官方 Chromium 发出。**第十七轮修正后的真实账号登录仍待复测**，详见 [macOS 逆向与适配](docs/macos-adaptation.md)。旧版的实际账号下载验证记录见 [协议说明](docs/protocol.md)。
+**验证范围** 传输、WebDAV 和公开登录 profile 的完整跳转流程使用本地模拟网盘、CDN、OSS 与 CAS 验证。Windows 本机播放测试采用本地数据，未测量真实网盘吞吐。macOS 适配另外实测了真实公开 CAS 的取码/等待、无凭证 Drive 的预期 401，以及隔离官方 native 桥的取码、高层 QR 登录入口待确认状态、断线重连和清理。用户真实手机实测公开 CAS 能确认但换票后 Drive 返回 HTTP 401 / 31001；native 桥随后走通手机确认、读取现代 Cookie 并进入 Go Drive 校验。第六轮误把主进程专用的 `guid` 头加到渲染器式请求，第八轮真机得到具体 `HTTP 403 / 14007 [parms forbid]` 后已对照渲染器代码撤回该头，并按当前官方 `sortableList()` 补齐列表查询参数。第八轮撤回 `guid` 并补全官方排序参数后，第九轮真机完成确认并下发 Cookie，先遇到本机 TCP `EADDRNOTAVAIL`（已先关闭官方临时实例并加入幂等 GET 有界退避），随后得到真实 `HTTP 403 / 14007 [parms forbid]`。第十轮用隔离官方 guest 的 CDP 网络事件捕获实际线上请求：UA 不带 Channel 后缀、含 Chromium client hints/Fetch Metadata/Accept-Language、不发 Origin/Referer、Cookie 仅域匹配的 `__kuus`/`__uus`，并保留 axios 原始 `_sort` 分隔符；Go 已逐项对齐，并增加登录时渲染器 XHR A/B 诊断。第十轮真机显示官方渲染器 XHR 已回 HTTP 200，而 Go 仍 403 / 14007，且捕获到 Go 仍缺少的两个 Chromium 自动头 `accept-encoding` 与 `priority`。第十一轮已补齐并支持 gzip/deflate/zstd 响应解码（Brotli 时 GET 有界回退），同时把登录时官方 XHR 探针改为按 native 解密后报告真实业务码/响应类别。第十一轮真机诊断给出 `rendererCompare[goenc=http200/len=10502/enc=none/ct=json/ce=gzip/code=0 ... axraw=... code=0 ...]`：官方 Chromium 请求在相同 Cookie/X-U/查询参数下已确认业务 `code=0`，Go 仍 403/14007，剩余差异锁定为 TLS/HTTP2 传输指纹。第十二轮默认 macOS 生产第一方 HTTPS 请求改走 Chromium 指纹传输（Chrome_131 近似官方 Chrome 130，匹配头顺序与 HTTP/2 设置），非生产/自定义 Transport 回退 Go。第十二轮股票 Chrome_131 profile 真机仍 403/14007；第十三轮用回环 CONNECT 代理抓取官方 Electron 的 ClientHello，发现其扩展集合与股票 Chrome_131 不同（无 certificate compression/ML-KEM，ALPN 顺序 http/1.1→h2），已重建自定义 Electron Chrome130 profile，并捕获成功官方探针的真实 Cookie/X-U/UA 安全采用。第十三轮真机 `compare[ck=match xu=diff ua=match]` 证明头值均已对齐，继续抓官方 HTTP/2 帧发现其 HEADERS priority 为 Exclusive=true/StreamDep=0/Weight=219，而 tls-client 默认 255；第十四轮已显式匹配 HEADERS priority Weight=219，并强制每个 API 请求使用新连接的首流以固定该指纹，同时在探针前清缓存。第十四轮真机仍失败；第十五轮 HPACK 解码官方 HTTP/2 HEADERS 后发现 Chromium 请求头序并非字母序（GET 为 sec-ch-ua-platform→user-agent→accept→sec-ch-ua→…→accept-encoding→accept-language→cookie→priority，POST 另在固定位置插入 content-length/content-type），已按抓包精确重排。第十五轮仍 14007；第十六轮探针强制禁用缓存/Service Worker，只信任 `cache=none` 的真实 code=0，并在采用捕获 X-U 仍失败时回退原始 native `getUserInfo` 三字段重试。第十六轮真机仍失败（cache=none、原始头回退也 14007）。第十七轮改为严格遵守官方客户端逻辑：macOS 生产第一方 JSON API（含 Go `ValidateSession`）直接由官方 Electron 渲染器通过 XHR 执行；扫码确认后保留已登录隔离实例作为 Client 的浏览器 transport，保存会话则在后台懒启动临时官方实例并注入 Cookie/X-U。Go 仍负责查询构造、响应解析与列表结构校验，但线上请求由官方 Chromium 发出。**第十七轮修正后的真实账号登录仍待复测**，详见 [macOS 逆向与适配](docs/macos-adaptation.md)。旧版的实际账号下载验证记录见 [协议说明](docs/protocol.md)。
 
 **Windows 7.7.5.1119 的历史官方桥阶段验证**：用全新临时 profile 启动本机官方客户端，仅做隔离 guest 探测；已确认 `chrome.account` 取码/QR 登录待确认（55401）/访客 `getUserInfo`、`quantum.wsg` 与 `chrome.quarkBizPrivate.encryptOrDecrypt` 往返、clouddrive 主渲染器 guest sort XHR 返回 `HTTP 401 / code:31001`，并验证 Go 共享桥的取码、断线重连、clouddrive 渲染器目标选择和在 Windows 上清理进程树/临时目录。该阶段仅作历史对照；Windows 默认路径此后已改为纯 Go 独立 native 登录，真实扫码、Drive 列举/下载和 WebDAV 验证见 [原生登录逆向记录](docs/native-login-reverse.md)。
 
@@ -328,7 +375,7 @@ go vet ./...
 
 - 夸克私有接口可能变化；若列表/上传字段变化，请按 [docs/protocol.md](docs/protocol.md) 更新 SDK 并运行测试。
 - macOS 扫码的 native 层由隔离启动的本机官方客户端完成，Go 不包含 WSG 签名/载荷加密算法；因此默认 macOS 扫码依赖本机 `/Applications/QuarkCloudDrive.app`。旧公开 CAS 只能作回退诊断，实测确认后仍被 Drive 401 / 31001 拒绝。当前版本按官方主进程 User 类验收 native `uId`/`uid_wsg`、`__kuus`/`__uus` Cookie，并只附带官方渲染器请求拦截规则注入的 `X-U-KPS-WG`、`X-U-SIGN-WG`、`X-U-VCODE` 三个头（不发送主进程直连专用的 `guid`）；列表及登录校验使用当前渲染器 `sortableList()` 的完整查询参数，并复现线上捕获的渲染器浏览器信封：无 Channel 后缀 UA、`sec-ch-ua*`、`sec-fetch-*`、`Accept-Language`，不发 Origin/Referer，仅发送域匹配的 `__kuus`/`__uus` Cookie，`_sort` 保留原始 `:`/`,`，并补发官方 XHR 的 `Accept-Encoding: gzip, deflate, br, zstd` 与 `Priority: u=1, i`；响应按 Content-Encoding 解压，LoginError 的探针仅保留固定标签与数值业务码。账号材料保存在类 Unix 权限 `0600`（Windows 依赖用户目录 ACL）的会话文件中，可能过期，失效后需重新扫码。Go 始终以真实 Drive 列表成功为唯一接受标准；生产 macOS 第一方 HTTPS 请求在无桥时另经 Chromium TLS/HTTP2 指纹传输（tls-client Chrome_131 近似 Chrome 130），普通测试和自定义 Transport 仍走 Go。
-- Windows 的 native 层同样由隔离启动的本机官方 Windows 客户端完成，当前默认 Windows 桌面 profile 依赖本机官方客户端（7.7.5.1119 已适配；通过卸载注册表定位最高完整版本目录，可设 `QUARKDAV_OFFICIAL_QUARK_EXE` 覆盖）。Windows guest 已验证 native 取码/待确认、WSG 基础接口、clouddrive 主渲染器选择与清理；**真实手机确认后的会话、目录和传输尚未复测**。Windows 无桥时 TLS 回退仅为近似（tls-client Chrome_133；官方为 Chromium 144），不应和已挂官方渲染器的生产路径混为一谈。
+- Windows 默认使用独立扫码登录。仅在选择 `--qr-mode official` 时需要本机安装夸克客户端。程序通过卸载注册表定位安装目录，也可设置 `QUARKDAV_OFFICIAL_QUARK_EXE` 指定路径。
 - 下载的桌面 UA 后缀、`support_error_code` 与 CDN 校验规则来自官方客户端 7.7.5.1119；若夸克升级客户端或调整灰度策略，需要以新版本重新核对。用普通浏览器 UA 或自行去掉后缀会导致大文件下载被拒（23018）。
 - 302 重定向模式依赖客户端自行携带夸克 Cookie 访问 CDN；普通 WebDAV 客户端若无法做到，请使用默认的 `relay` 模式。302 模式下服务端无法观察 CDN 的提前拒绝，链接刷新依赖 `auth_key`/`Expires` 的提前 1800 秒判断。
 - `DownloadReader` 支持一次传输内的短读恢复，未保存跨进程的断点记录。若 CDN 忽略 Range，起点超过 4 MiB 的跳转会返回错误，以免从头下载数 GiB。

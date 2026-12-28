@@ -260,7 +260,11 @@ func (m *model) finishTransfer(v doneMsg) tea.Cmd {
 	}
 	m.job = nil
 	if v.err != nil {
-		m.say(reason(v.err), true)
+		if t.upload {
+			m.say(reason(v.err), true)
+		} else {
+			m.downloadFailed("", v.err)
+		}
 		return nil
 	}
 	if !t.upload {
@@ -376,8 +380,16 @@ func (t *transfer) download(ctx context.Context, c *quark.Client) error {
 	return publishDownload(ctx, out.Name(), t.local)
 }
 
-func removeOwnedFile(path string, owned os.FileInfo) {
-	if current, err := os.Lstat(path); err == nil && os.SameFile(owned, current) {
-		_ = os.Remove(path)
+func removeOwnedFile(path string, owned os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(owned, current) {
+		return nil
+	}
+	return os.Remove(path)
 }

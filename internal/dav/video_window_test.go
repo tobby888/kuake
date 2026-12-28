@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -160,6 +162,81 @@ func checkWindow(t *testing.T, b *videoBuffer, pos, lo, hi int64) *os.File {
 	return b.chunks[pos].file
 }
 
+func checkReleased(t *testing.T, file *os.File) {
+	t.Helper()
+	// Stat on a closed Windows handle reports ERROR_INVALID_HANDLE. ReadAt
+	// checks Go's closed state on every platform. Also verify actual unlink.
+	if _, err := file.ReadAt(make([]byte, 1), 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("cache handle %q was not closed: %v", file.Name(), err)
+	}
+	if _, err := os.Lstat(file.Name()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cache file %q was not removed: %v", file.Name(), err)
+	}
+}
+
+func TestVideoFileDeleteOnClose(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 3; i++ {
+		dir = filepath.Join(dir, "视频 缓存 "+strings.Repeat("x", 80))
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file, err := createVideoFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteString("media"); err != nil {
+		t.Fatal(err)
+	}
+	var buf [5]byte
+	if _, err := file.ReadAt(buf[:], 0); err != nil || string(buf[:]) != "media" {
+		t.Fatalf("cache read = %q, %v", buf, err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkReleased(t, file)
+}
+
+func TestWindowClearDuringHeader(t *testing.T) {
+	blocked := make(chan struct{})
+	fs, item := windowFixture(t, 8<<20, func(r *http.Request, pos int64) {
+		if pos == 0 {
+			close(blocked)
+			<-r.Context().Done()
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := fs.videoFor(ctx, item, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal("header did not reach the CDN")
+	}
+	b.mu.Lock()
+	head, active := b.chunks[0].file, b.active
+	b.mu.Unlock()
+	if active != 1 {
+		t.Fatalf("header worker count = %d", active)
+	}
+	fs.ClearVideoCache()
+	checkReleased(t, head)
+	select {
+	case <-b.done:
+		if !errors.Is(b.err, context.Canceled) {
+			t.Fatalf("header result after clear: %v", b.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("header download still pending after clear")
+	}
+}
+
 func TestWindowEvictionSeekAndClose(t *testing.T) {
 	const minute = 9<<20 + 123
 	fs, item := windowFixture(t, minute, nil)
@@ -188,9 +265,7 @@ func TestWindowEvictionSeekAndClose(t *testing.T) {
 	if got := fs.VideoCacheSize(); got != 2*minute {
 		t.Fatalf("cache after eviction = %d, want %d", got, 2*minute)
 	}
-	if _, err := head.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatal("played chunk still holds disk space")
-	}
+	checkReleased(t, head)
 	seek := b.beginStream()
 	read(7*minute, seek)
 	current := checkWindow(t, b, 7*minute, 7*minute, 8*minute)
@@ -199,9 +274,7 @@ func TestWindowEvictionSeekAndClose(t *testing.T) {
 	}
 	read(6*minute, b.beginStream())
 	checkWindow(t, b, 6*minute, 6*minute, 7*minute)
-	if _, err := current.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatal("backward seek retained a chunk beyond the new end")
-	}
+	checkReleased(t, current)
 	if err := fs.Prebuffer(ctx, item, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -210,12 +283,11 @@ func TestWindowEvictionSeekAndClose(t *testing.T) {
 	if err := fs.Prebuffer(ctx, item, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := restart.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatal("movie switch retained the old file")
-	}
+	checkReleased(t, restart)
 	last := checkWindow(t, fs.video, 0, 0, videoStartup)
 	fs.ClearVideoCache()
-	if _, err := last.Stat(); !errors.Is(err, os.ErrClosed) || fs.VideoCacheSize() != 0 {
+	checkReleased(t, last)
+	if fs.VideoCacheSize() != 0 {
 		t.Fatal("clearing the video cache retained cached data")
 	}
 	if err := fs.Prebuffer(ctx, item, nil); err != nil {
@@ -228,9 +300,7 @@ func TestWindowEvictionSeekAndClose(t *testing.T) {
 	if err := fs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := last.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatal("shutdown retained cached files")
-	}
+	checkReleased(t, last)
 }
 
 func TestWindowCancelsObsoleteDownloads(t *testing.T) {
@@ -337,11 +407,14 @@ func TestWindowBudgetAndIdleRelease(t *testing.T) {
 	}
 	read(videoHead)
 	checkWindow(t, b, videoHead, 0, videoHead+minute)
+	// PotPlayer reopens the same URL several times for format detection.
+	// Reading the cached header must not discard work beyond the first 8 MiB.
+	stream = b.beginStream()
+	read(0)
+	checkWindow(t, b, videoHead, 0, videoHead+minute)
 	read(minute)
 	current := checkWindow(t, b, minute, minute-videoHistory, 2*minute)
-	if _, err := head.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatal("history beyond budget still on disk")
-	}
+	checkReleased(t, head)
 	age := func() {
 		b.mu.Lock()
 		b.lastRead = time.Now().Add(-videoIdle)
@@ -355,7 +428,8 @@ func TestWindowBudgetAndIdleRelease(t *testing.T) {
 	}
 	age()
 	fs.expireVideo(b)
-	if _, err := current.Stat(); !errors.Is(err, os.ErrClosed) || fs.VideoCacheSize() != 0 {
+	checkReleased(t, current)
+	if fs.VideoCacheSize() != 0 {
 		t.Fatal("idle window still on disk")
 	}
 	if err := fs.Prebuffer(ctx, item, nil); err != nil {

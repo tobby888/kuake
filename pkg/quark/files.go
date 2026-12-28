@@ -102,7 +102,7 @@ func (c *Client) CachedDownloadItem(segments []string) (FileItem, bool) {
 	c.dlMu.Lock()
 	link, ok := c.dlCache[item.FID]
 	c.dlMu.Unlock()
-	return item, ok && !downloadURLExpiring(link.URL, now)
+	return item, ok && !c.downloadURLExpiring(link.URL, now)
 }
 
 // Share a listing across concurrent HEAD, Range and PROPFIND requests. Only
@@ -194,10 +194,34 @@ func (c *Client) trimDirCache(now time.Time) {
 	}
 }
 
+// Both list APIs sort newest first. A WebDAV path can only address the
+// first occurrence of a particular name, even across page boundaries.
+func (d *dirSnapshot) add(dirFID string, item FileItem, seenFID map[string]struct{}) {
+	name := CleanFileName(item.FileName)
+	if name == "" || item.FID == "" {
+		return
+	}
+	if _, dup := seenFID[item.FID]; dup {
+		return
+	}
+	if _, dup := d.byName[name]; dup {
+		return
+	}
+	item.FileName = name
+	if item.PdirFID == "" {
+		item.PdirFID = dirFID
+	}
+	seenFID[item.FID] = struct{}{}
+	d.byName[name] = len(d.items)
+	d.items = append(d.items, item)
+}
+
 func (c *Client) fetchDirPages(ctx context.Context, dirFID string) (*dirSnapshot, error) {
-	var all []FileItem
+	if c.IsOAuth() {
+		return c.fetchOAuthDirPages(ctx, dirFID)
+	}
+	dir := &dirSnapshot{byName: make(map[string]int)}
 	seenFID := make(map[string]struct{})
-	byName := make(map[string]int)
 	fetched := 0
 	lastSignature := ""
 	for page := 1; page <= maxListPages; page++ {
@@ -223,29 +247,9 @@ func (c *Client) fetchDirPages(ctx context.Context, dirFID string) (*dirSnapshot
 			return nil, fmt.Errorf("decode folder %s page %d list: %w", dirFID, page, err)
 		}
 		meta := decodeListMetadata(env.Metadata)
-		addedOnPage := 0
+		before := len(dir.items)
 		for _, item := range pageItems {
-			name := CleanFileName(item.FileName)
-			if name == "" || item.FID == "" {
-				continue
-			}
-			item.FileName = name
-			if item.PdirFID == "" {
-				item.PdirFID = dirFID
-			}
-			if _, dup := seenFID[item.FID]; dup {
-				continue
-			}
-			if _, dup := byName[name]; dup {
-				// A WebDAV path cannot address two entries with the same name.
-				// Quark normally renames duplicates on upload; if an account
-				// already contains one, keep the first (newest-first ordering).
-				continue
-			}
-			seenFID[item.FID] = struct{}{}
-			byName[name] = len(all)
-			all = append(all, item)
-			addedOnPage++
+			dir.add(dirFID, item, seenFID)
 		}
 		fetched += len(pageItems)
 		if len(pageItems) == 0 {
@@ -269,7 +273,7 @@ func (c *Client) fetchDirPages(ctx context.Context, dirFID string) (*dirSnapshot
 		// page can consist solely of duplicate names that the API still counts
 		// toward _total.
 		signature := pageItems[0].FID + "|" + pageItems[len(pageItems)-1].FID + "|" + strconv.Itoa(len(pageItems))
-		if signature == lastSignature && addedOnPage == 0 {
+		if signature == lastSignature && len(dir.items) == before {
 			break
 		}
 		lastSignature = signature
@@ -277,7 +281,7 @@ func (c *Client) fetchDirPages(ctx context.Context, dirFID string) (*dirSnapshot
 			return nil, fmt.Errorf("list folder %s exceeded %d pages", dirFID, maxListPages)
 		}
 	}
-	return &dirSnapshot{items: all, byName: byName}, nil
+	return dir, nil
 }
 
 // SplitPath normalizes a slash-separated remote path into non-empty segments.
@@ -349,6 +353,9 @@ func (c *Client) CreateFolder(ctx context.Context, parentFID, name string) (stri
 	if err := ValidateName(name); err != nil {
 		return "", err
 	}
+	if c.IsOAuth() {
+		return c.createOAuthFolder(ctx, parentFID, name)
+	}
 	payload := map[string]any{
 		"pdir_fid":      parentFID,
 		"file_name":     name,
@@ -386,6 +393,9 @@ func (c *Client) RenameFID(ctx context.Context, fid, newName string) error {
 	if err := ValidateName(newName); err != nil {
 		return err
 	}
+	if c.IsOAuth() {
+		return c.renameOAuthFile(ctx, fid, newName)
+	}
 	payload := map[string]any{"fid": fid, "file_name": newName}
 	_, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file/rename", nil, payload)
 	c.invalidateAll()
@@ -402,6 +412,9 @@ func (c *Client) MoveFID(ctx context.Context, fid, toParentFID string) error {
 	}
 	if toParentFID == "" {
 		toParentFID = rootFID
+	}
+	if c.IsOAuth() {
+		return c.moveOAuthFile(ctx, fid, toParentFID)
 	}
 	payload := map[string]any{
 		"action_type":  1,
@@ -423,6 +436,9 @@ func (c *Client) DeleteFID(ctx context.Context, fid string) error {
 	}
 	if fid == rootFID {
 		return errors.New("cannot delete the drive root")
+	}
+	if c.IsOAuth() {
+		return fmt.Errorf("delete: %w", ErrOAuthUnsupported)
 	}
 	payload := map[string]any{
 		"action_type":  2,
@@ -466,6 +482,9 @@ func (c *Client) runFIDTask(ctx context.Context, endpoint string, payload any, f
 func (c *Client) WaitTask(ctx context.Context, taskID string) error {
 	if strings.TrimSpace(taskID) == "" {
 		return errors.New("task_id is empty")
+	}
+	if c.IsOAuth() {
+		return c.waitOAuthMove(ctx, taskID)
 	}
 	for retryIdx := 0; retryIdx < taskMaxPolls; retryIdx++ {
 		q := url.Values{}

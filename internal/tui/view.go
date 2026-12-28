@@ -13,6 +13,9 @@ func (m *model) span() int {
 	if m.width < 64 {
 		return max(0, m.width-2)
 	}
+	if m.page == files || m.picker != nil {
+		return m.width - 4
+	}
 	return min(144, m.width-4)
 }
 
@@ -53,10 +56,18 @@ func (m *model) layout() ([]line, int) {
 	var rows []line
 	var listEnd int
 	switch {
-	case m.confirmQuit, m.field != noField, m.auth != nil, m.confirmingUpload():
+	case m.fullName != nil:
+		rows = m.fullName.view(w, h)
+	case m.outgoing != nil:
+		rows = m.shareView(w, h)
+	case m.confirmQuit, m.oauthSizeLimit, m.field != noField, m.auth != nil, m.confirmingUpload():
 		rows = m.dialog(w, h)
 	default:
 		head, foot := m.header(w), m.footer(w)
+		if h < 20 && (m.page == files || m.picker != nil) {
+			// Make room for the selection without losing any clickable rows.
+			head = head[:len(head)-1]
+		}
 		bh := h - len(head) - len(foot)
 		var body []line
 		switch {
@@ -71,6 +82,8 @@ func (m *model) layout() ([]line, int) {
 			body = m.serviceView(w, bh)
 		case m.page == players:
 			body = m.playerView(w, bh)
+		case m.page == links:
+			body = m.linksView(w, bh)
 		}
 		rows = append(head, body...)
 		for len(rows) < h-len(foot) {
@@ -104,7 +117,11 @@ func (m *model) header(w int) []line {
 
 	name := muted.Render("○ 未登录")
 	if m.client != nil {
-		name = aqua.Render("● ") + bold.Render(cut(m.name, 16))
+		mode := "Cookie"
+		if m.client.IsOAuth() {
+			mode = "OAuth"
+		}
+		name = aqua.Render("● "+mode+" ") + bold.Render(cut(m.name, 16))
 	}
 	right := hot("1", name)
 	if w >= 54 {
@@ -119,7 +136,7 @@ func (m *model) header(w int) []line {
 	}
 
 	var tabs line
-	for i, label := range []string{"账号", "文件", "服务", "播放器"} {
+	for i, label := range []string{"账号", "文件", "服务", "播放器", "转存"} {
 		key := strconv.Itoa(i + 1)
 		pad := " "
 		if w >= 54 {
@@ -135,13 +152,6 @@ func (m *model) header(w int) []line {
 			tabs = join(tabs, text(" "))
 		}
 		tabs = join(tabs, hot(key, style.Render(name)))
-	}
-	player := blue.Render("选择播放器 ›")
-	if m.playerFile(m.player) != "" {
-		player = aqua.Render("▶ ") + blue.Render(playerNames[m.player]+" ›")
-	}
-	if tabs.width()+lipgloss.Width(player)+2 <= w {
-		tabs = sides(tabs, hot("4", player), w)
 	}
 	return []line{sides(brand, right, w), tabs, rule(w)}
 }
@@ -190,6 +200,11 @@ func (m *model) footer(w int) []line {
 		hint = "点击播放器或用 ← → 切换"
 	case m.page == service:
 		hint = "WebDAV 只读中转"
+	case m.page == links:
+		hint = "s 分享链接   m 磁力链接   v 嗅探剪贴板   Enter 确认"
+		if m.client.IsOAuth() {
+			hint = "s 分享链接   v 嗅探剪贴板   Enter 确认"
+		}
 	}
 	if w-nav.width() < lipgloss.Width(hint)+2 {
 		hint = "点击按钮操作"
@@ -227,10 +242,12 @@ func option(key, name, value string, w int) line {
 
 func (m *model) accountView(w, h int) []line {
 	loggedIn := m.client != nil
-	title, detail, note := "登录夸克网盘", "请用夸克 App 扫码确认", "请勿分享二维码或 Cookie"
+	title, detail, note := "登录夸克网盘", "选择登录方式", "请勿分享二维码、授权码或 Cookie"
 	if loggedIn {
-		title, detail, note = "已登录  "+cut(m.name, 18), "当前会话保存在本机", "重新登录会替换本机会话"
-		if m.persistence == nil {
+		title, detail, note = "已登录  "+cut(m.name, 18), "Cookie · 当前会话保存在本机", "重新登录会替换本机会话"
+		if m.client.IsOAuth() {
+			detail = "官方 OAuth · 仅访问已授权文件"
+		} else if m.persistence == nil {
 			detail = "QUARK_COOKIE · 仅本次使用"
 		}
 	}
@@ -244,15 +261,22 @@ func (m *model) accountView(w, h int) []line {
 		cw -= 32
 	}
 	var actions []line
+	reload := "读取已有会话"
 	if loggedIn {
-		actions = []line{option("enter", "打开网盘文件", "", cw), option("s", "重新扫码", "", cw), option("c", "导入 Cookie", "", cw), option("r", "重新校验", "", cw)}
+		actions = []line{option("enter", "打开网盘文件", "", cw), option("s", "重新扫码", "", cw)}
+		reload = "重新校验"
 	} else {
-		actions = []line{option("enter", "扫码登录", "", cw), option("c", "导入 Cookie", "", cw), option("r", "读取已有会话", "", cw)}
+		actions = []line{option("enter", "扫码登录", "", cw)}
 	}
+	actions = append(actions,
+		option("o", "官方 OAuth 登录", "", cw),
+		option("m", "输入授权码", "", cw),
+		option("c", "导入 Cookie", "", cw),
+		option("r", reload, "", cw))
 	body := []line{{}, text(bold.Render(detail)), {}}
 	for _, action := range actions {
 		body = append(body, action)
-		if h >= 15 || !loggedIn {
+		if h >= 2*len(actions)+7 {
 			body = append(body, line{})
 		}
 	}
@@ -328,7 +352,7 @@ func (m *model) serviceView(w, h int) []line {
 	if m.playAfterStart != "" {
 		item, _ := m.browser.selected()
 		label := "▶ " + playerNames[m.player] + "  "
-		body = append(body, text(aqua.Render(label)+bold.Render(fileLabel(clean(item.FileName), cw-lipgloss.Width(label)))), line{})
+		body = append(body, hot("f", aqua.Render(label)+bold.Render(fileLabel(clean(item.FileName), cw-lipgloss.Width(label)))), line{})
 		actions = buttons(cw, button{"enter", "启动并播放"}, button{"esc", "返回"})
 	}
 	for i, row := range []line{
@@ -399,7 +423,7 @@ func (m *model) playerView(w, h int) []line {
 		mode := "内存预读"
 		if m.options.DisablePrefetch {
 			mode = "预取已关闭"
-		} else if m.player == infuse {
+		} else if usesVideoCache(m.player) {
 			mode = "滚动缓存"
 		}
 		body = append(body, rule(cw), sides(text(aqua.Render("WebDAV")), text(muted.Render(mode)), cw))

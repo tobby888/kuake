@@ -5,6 +5,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"runtime"
 	"strings"
 
 	"golang.org/x/net/webdav"
@@ -51,6 +52,25 @@ var mediaTypes = map[string]string{
 // IsVideo reports whether the file has a known video extension.
 func IsVideo(name string) bool {
 	return strings.HasPrefix(mediaTypes[strings.ToLower(path.Ext(name))], "video/")
+}
+
+// Only explicit player identifiers should start a rolling cache. Generic
+// clients (including Lavf) may be probes or ordinary file downloads.
+func isRollingClient(userAgent string) bool {
+	ua := strings.ToLower(userAgent)
+	if strings.Contains(ua, "infuse") || strings.Contains(ua, "firecore") {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		for _, token := range strings.Fields(ua) {
+			product, _, _ := strings.Cut(token, "/")
+			switch product {
+			case "potplayer", "potplayer64", "potplayermini", "potplayermini64", "vlc", "libvlc", "mpv":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Conditional requests must evaluate validators against the normal listing.

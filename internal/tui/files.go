@@ -260,6 +260,17 @@ func (m *model) fileKey(key string) tea.Cmd {
 		return m.edit(mkdir, "")
 	case "u":
 		return m.chooseLocal(true, quark.FileItem{})
+	case "s":
+		if !m.client.IsOAuth() {
+			m.say("创建分享链接需官方 OAuth，请按 1 再按 o 登录", true)
+			return nil
+		}
+		if !ok || item.FID == "" {
+			m.say("请先选择要分享的文件或文件夹", true)
+			return nil
+		}
+		m.say("", false)
+		m.outgoing = &shareDialog{item: item}
 	case "d":
 		if !ok || item.IsDir() {
 			m.say("请先选择要下载的文件", true)

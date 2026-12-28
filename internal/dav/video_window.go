@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"os"
-	"runtime"
 	"sync"
 	"time"
 
@@ -61,9 +60,6 @@ func (c *videoChunk) close() {
 	}
 	if c.file != nil {
 		c.file.Close()
-		if runtime.GOOS == "windows" {
-			os.Remove(c.file.Name())
-		}
 	}
 }
 
@@ -246,15 +242,9 @@ func (b *videoBuffer) startLocked(start, end int64) *videoChunk {
 }
 
 func (b *videoBuffer) openChunk(start int64, c *videoChunk) error {
-	file, err := os.CreateTemp(b.dir, "quarkdav-video-*")
+	file, err := createVideoFile(b.dir)
 	if err != nil {
 		return err
-	}
-	if runtime.GOOS != "windows" {
-		if err := os.Remove(file.Name()); err != nil {
-			file.Close()
-			return err
-		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -301,7 +291,12 @@ func (b *videoBuffer) readAt(ctx context.Context, p []byte, off int64, stream ui
 		if b.minute != 0 {
 			start, _ = b.bounds(off)
 			c := b.chunks[start]
-			if !b.closed && stream != 0 && stream == b.stream && (start != b.anchor || c == nil || c.available(off) < 0) {
+			// Some players repeatedly open the URL from byte zero. Serve a
+			// cached header without shrinking the rolling window to startup
+			// size. A real rewind advances it on the next block or cache miss.
+			headerHit := start == 0 && c != nil && c.available(off) > 0
+			move := start != b.anchor || c == nil || c.available(off) < 0
+			if !b.closed && stream != 0 && stream == b.stream && move && !headerHit {
 				b.moveLocked(off)
 			}
 		}

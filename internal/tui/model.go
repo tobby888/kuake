@@ -24,6 +24,7 @@ const (
 	files
 	service
 	players
+	links
 )
 
 type field int
@@ -38,9 +39,12 @@ const (
 	username
 	password
 	playerPath
+	shareLink
+	magnetLink
+	oauthCode
 )
 
-var labels = []string{"", "夸克 Cookie", "筛选当前目录", "新建文件夹", "本机路径", "服务端口", "WebDAV 用户名", "WebDAV 密码", "播放器路径"}
+var labels = []string{"", "夸克 Cookie", "筛选当前目录", "新建文件夹", "本机路径", "服务端口", "WebDAV 用户名", "WebDAV 密码", "播放器路径", "分享链接", "磁力链接", "官方 OAuth 授权码"}
 
 type model struct {
 	ctx                 context.Context
@@ -50,6 +54,7 @@ type model struct {
 	page                page
 	notice              string
 	failed, confirmQuit bool
+	oauthSizeLimit      bool
 	lastClick           rowClick
 	timer               *time.Timer
 	listBody            string
@@ -60,12 +65,16 @@ type model struct {
 	inputOffset int
 	editID      int
 	auth        *login
+	openBrowser func(string) error
+	copyText    func(string) error
 	client      *quark.Client
 	name        string
 	persistence *sessionWriter
 
 	browser                browser
 	picker                 *picker
+	fullName               *nameDialog
+	outgoing               *shareDialog
 	localDir               string
 	job                    *transfer
 	buffer                 *videoBuffer
@@ -76,11 +85,14 @@ type model struct {
 	playerPaths            []string
 	detected               detectedPlayers
 	scanning, playerChosen bool
+	links                  linkState
 }
 
 func newModel(ctx context.Context, session string, opts quark.Options) *model {
 	return &model{ctx: ctx, session: session, options: opts, width: 80, height: 24,
-		settings: defaultSettings(), player: localPlayers[0], playerPaths: make([]string, len(playerNames))}
+		openBrowser: quark.OpenBrowser,
+		copyText:    clipboard.WriteAll,
+		settings:    defaultSettings(), player: localPlayers[0], playerPaths: make([]string, len(playerNames))}
 }
 
 func Run(session string, opts quark.Options) error {
@@ -89,6 +101,10 @@ func Run(session string, opts quark.Options) error {
 	defer func() {
 		cancel()
 		m.cancelLogin()
+		if m.links.cancel != nil {
+			m.links.cancel()
+			m.links.cancel = nil
+		}
 		if m.server != nil {
 			m.server.Close()
 		}
@@ -232,6 +248,16 @@ func reason(err error) string {
 		}
 	}
 	switch {
+	case errors.Is(err, quark.ErrOAuthDenied):
+		return "未获授权，请在浏览器中确认后重试"
+	case errors.Is(err, quark.ErrOAuthCode):
+		return "授权码无效或已过期，请按 o 重新授权"
+	case errors.Is(err, quark.ErrOAuthPrevious):
+		return "本机没有该账号的 OAuth 会话，请在夸克网盘 App 重新授权"
+	case errors.Is(err, quark.ErrOAuthDownloadSizeLimit):
+		return "OAuth 文件大小受限（23018），请改用 Cookie 登录"
+	case errors.Is(err, quark.ErrOAuthUnsupported):
+		return "请按 1 再按 c 导入 Cookie，OAuth 暂不支持此操作"
 	case errors.Is(err, quark.ErrAuthExpired):
 		return "会话已失效，请按 1 重新登录"
 	case errors.Is(err, quark.ErrRateLimited):
@@ -281,11 +307,21 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = v.Width, v.Height
+		if m.fullName != nil {
+			m.fullName.page = 0
+		}
 	case tea.MouseMsg:
 		return m, m.mouse(v)
 	case tick:
 		if m.persistence != nil && m.persistence.failed.Swap(false) {
-			m.say("会话刷新后保存失败，请检查配置目录权限", true)
+			m.persistence.mu.Lock()
+			saveErr := m.persistence.err
+			m.persistence.mu.Unlock()
+			if saveErr != nil {
+				m.say("会话刷新后保存失败："+trimNotice(saveErr.Error(), 180), true)
+			} else {
+				m.say("会话刷新后保存失败，请检查配置目录权限", true)
+			}
 		}
 		if m.job != nil {
 			m.job.updateSpeed(time.Time(v))
@@ -299,6 +335,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.nextTick()
 	case authMsg:
 		return m, m.handleLogin(v)
+	case createdShareMsg:
+		m.handleCreatedShare(v)
 	case detectedPlayers:
 		m.applyDetection(v)
 	case listMsg:
@@ -315,6 +353,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.server = nil
 			m.say("WebDAV 服务意外结束，请检查监听地址", true)
 		}
+	case linkClipboardMsg:
+		return m, m.handleClipboard(v)
+	case shareLookupMsg:
+		return m, m.handleShareLookup(v)
+	case shareSaveMsg:
+		return m, m.handleShareSave(v)
+	case magnetParseMsg:
+		return m, m.handleMagnetParse(v)
+	case linkUpdate:
+		return m, m.handleLinkUpdate(v)
 	case notice:
 		m.say(v.text, v.failed)
 	case tea.KeyMsg:
@@ -345,12 +393,22 @@ func (m *model) activate(key string) tea.Cmd {
 		m.cancelBuffer()
 		return tea.Quit
 	}
+	if m.fullName != nil {
+		m.nameKey(key)
+		return nil
+	}
+	if m.outgoing != nil {
+		return m.shareKey(key)
+	}
 	if m.confirmQuit {
 		if key == "y" || key == "Y" {
 			return tea.Quit
 		}
 		m.confirmQuit = false
 		return nil
+	}
+	if m.oauthSizeLimit {
+		return m.oauthSizeLimitKey(key)
 	}
 	if m.field != noField {
 		switch key {
@@ -376,12 +434,15 @@ func (m *model) activate(key string) tea.Cmd {
 		return tea.Quit
 	}
 	if m.auth != nil {
-		if key == "esc" {
-			m.cancelLogin()
-			m.say("登录已取消", false)
+		return m.loginKey(key)
+	}
+	if key == "f" || key == "saveName" {
+		name := m.selectedName()
+		if key == "saveName" && m.picker != nil {
+			name = m.picker.item.FileName
 		}
-		if key == "o" && m.auth.qr != "" {
-			m.openQR()
+		if name != "" {
+			m.fullName = &nameDialog{name: name}
 		}
 		return nil
 	}
@@ -389,7 +450,7 @@ func (m *model) activate(key string) tea.Cmd {
 		return m.pickerKey(key)
 	}
 	switch key {
-	case "1", "2", "3", "4":
+	case "1", "2", "3", "4", "5":
 		return m.goTo(page(key[0] - '1'))
 	case "tab", "shift+tab":
 		if m.client == nil {
@@ -399,9 +460,9 @@ func (m *model) activate(key string) tea.Cmd {
 			return m.goTo(account)
 		}
 		if key == "shift+tab" {
-			return m.goTo((m.page + 3) % 4)
+			return m.goTo((m.page + 4) % 5)
 		}
-		return m.goTo((m.page + 1) % 4)
+		return m.goTo((m.page + 1) % 5)
 	case "b":
 		if m.showVideoCache() {
 			m.cancelBuffer()
@@ -425,6 +486,12 @@ func (m *model) activate(key string) tea.Cmd {
 	if m.page == players {
 		return m.playerKey(key)
 	}
+	if m.page == links {
+		if m.client == nil {
+			return m.goTo(account)
+		}
+		return m.linkKey(key)
+	}
 	if m.client == nil {
 		return m.goTo(account)
 	}
@@ -438,9 +505,9 @@ func (m *model) goTo(p page) tea.Cmd {
 	m.listBody = ""
 	m.say("", false)
 	m.playAfterStart = ""
-	if m.client == nil && (p == files || p == service) {
+	if m.client == nil && (p == files || p == service || p == links) {
 		m.page = account
-		m.say("请先扫码登录或导入 Cookie", true)
+		m.say("请先扫码、使用 OAuth 或导入 Cookie 登录", true)
 		return nil
 	}
 	m.page = p
@@ -457,7 +524,7 @@ func (m *model) edit(f field, value string) tea.Cmd {
 	m.inputOffset = 0
 	in := textinput.New()
 	in.Cursor.SetMode(cursor.CursorStatic)
-	if f == cookie || f == password {
+	if f == cookie || f == password || f == oauthCode {
 		in.EchoMode = textinput.EchoPassword
 		in.EchoCharacter = '•'
 	}
@@ -474,6 +541,12 @@ func (m *model) endEdit() {
 func (m *model) submit(f field, value string) tea.Cmd {
 	trimmed := strings.TrimSpace(value)
 	switch f {
+	case oauthCode:
+		if trimmed == "" {
+			m.say("请输入 OAuth 授权码", true)
+			return nil
+		}
+		return m.beginLogin(oauth, trimmed)
 	case cookie:
 		if len(quark.ParseCookieHeader(trimmed)) == 0 {
 			m.say("请粘贴有效的 Cookie 请求头", true)
@@ -498,6 +571,19 @@ func (m *model) submit(f field, value string) tea.Cmd {
 		m.settings.user = trimmed
 	case password:
 		m.settings.password = value
+	case shareLink:
+		found := quark.ParseShareLinks(trimmed)
+		if len(found) == 0 {
+			m.say("未识别到夸克分享链接（示例：https://pan.quark.cn/s/…?pwd=XXXX）", true)
+			return nil
+		}
+		return m.startShareLookup(found[0])
+	case magnetLink:
+		if !quark.IsMagnet(trimmed) {
+			m.say("请输入 magnet:?xt=urn:btih:… 磁力链接", true)
+			return nil
+		}
+		return m.parseMagnet(trimmed)
 	}
 	return nil
 }

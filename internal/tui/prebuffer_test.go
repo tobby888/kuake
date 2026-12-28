@@ -1,3 +1,5 @@
+//go:build darwin || windows
+
 package tui
 
 import (
@@ -11,7 +13,7 @@ import (
 	"github.com/kuake/quarkdav/internal/testquark"
 )
 
-func infuseFixture(t *testing.T) (*model, *testquark.Server) {
+func prebufferFixture(t *testing.T) (*model, *testquark.Server) {
 	t.Helper()
 	m, s := mouseFixture(t)
 	s.CreateFile("0", "01.mkv", []byte("first movie"))
@@ -24,13 +26,13 @@ func infuseFixture(t *testing.T) (*model, *testquark.Server) {
 		t.Fatal(err)
 	}
 	m.server = &server{Server: &http.Server{Addr: "127.0.0.1:8080"}, fs: fs}
-	m.player = infuse
-	m.playerPaths[infuse] = fakeMacBundle(t, t.TempDir(), "Infuse", "Infuse")
+	t.Cleanup(func() { fs.Close() })
+	m.playerPaths[m.player] = testPlayerPath(t)
 	return m, s
 }
 
-func TestInfusePrebufferBeforeLaunch(t *testing.T) {
-	m, s := infuseFixture(t)
+func TestPrebufferBeforeLaunch(t *testing.T) {
+	m, s := prebufferFixture(t)
 	cmd := press(m, "p")
 	if cmd == nil || m.buffer == nil || !strings.Contains(m.View(), "预缓存") {
 		t.Fatal(m.View())
@@ -63,8 +65,7 @@ func TestInfusePrebufferBeforeLaunch(t *testing.T) {
 }
 
 func TestClearVideoCache(t *testing.T) {
-	m, s := infuseFixture(t)
-	defer m.server.fs.Close()
+	m, s := prebufferFixture(t)
 	done := press(m, "p")()
 	if !strings.Contains(m.View(), "11 B") || !strings.Contains(m.View(), "视频缓存") {
 		t.Fatal(m.View())
@@ -89,8 +90,8 @@ func TestClearVideoCache(t *testing.T) {
 	}
 }
 
-func TestInfusePrebufferStaleResult(t *testing.T) {
-	m, _ := infuseFixture(t)
+func TestPrebufferStaleResult(t *testing.T) {
+	m, _ := prebufferFixture(t)
 	start := press(m, "enter")
 	if start == nil || m.buffer == nil {
 		t.Fatal("enter did not start buffering")
@@ -119,8 +120,8 @@ func TestInfusePrebufferStaleResult(t *testing.T) {
 	}
 }
 
-func TestInfusePrebufferCanceledOrFailed(t *testing.T) {
-	m, s := infuseFixture(t)
+func TestPrebufferCanceledOrFailed(t *testing.T) {
+	m, s := prebufferFixture(t)
 	cmd := press(m, "p")
 	if cmd == nil || m.buffer == nil {
 		t.Fatal(m.View())
@@ -139,8 +140,8 @@ func TestInfusePrebufferCanceledOrFailed(t *testing.T) {
 	}
 }
 
-func TestInfusePrebufferSkipsOtherActions(t *testing.T) {
-	m, s := infuseFixture(t)
+func TestPrebufferSkipsOtherActions(t *testing.T) {
+	m, s := prebufferFixture(t)
 	check := func(key string) {
 		t.Helper()
 		if cmd := press(m, key); cmd == nil || m.buffer != nil || s.DownloadRequestCount() != 0 {
@@ -154,18 +155,20 @@ func TestInfusePrebufferSkipsOtherActions(t *testing.T) {
 	m.browser.cursor = 2
 	check("enter")
 	m.browser.cursor = 0
-	m.player = vlc
-	check("p")
-	m.player = infuse
+	if m.player == infuse {
+		m.player = vlc
+		check("p")
+		m.player = infuse
+	}
 	m.browser.items[0].Size = 0
 	check("p")
 	m.browser.items[0].Size = 1
-	m.playerPaths[infuse] = ""
+	m.playerPaths[m.player] = ""
 	check("p")
 }
 
-func TestInfuseStreamsWhenTempDirDisappears(t *testing.T) {
-	m, s := infuseFixture(t)
+func TestPlayerStreamsWhenTempDirDisappears(t *testing.T) {
+	m, s := prebufferFixture(t)
 	data := strings.Repeat("movie", 256<<10)
 	s.CreateFile("0", "00.mkv", []byte(data))
 	drive(m, press(m, "r"))
@@ -185,7 +188,7 @@ func TestInfuseStreamsWhenTempDirDisappears(t *testing.T) {
 		t.Fatal("unavailable cache blocked streaming")
 	}
 	req := httptest.NewRequest(http.MethodGet, "/00.mkv", nil)
-	req.Header.Set("User-Agent", "Infuse/8")
+	req.Header.Set("User-Agent", playerNames[m.player]+"/8")
 	req.RemoteAddr = "127.0.0.1:50001"
 	res := httptest.NewRecorder()
 	dav.NewHandler(fs, dav.ServerOptions{}).ServeHTTP(res, req)

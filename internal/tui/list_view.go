@@ -86,8 +86,8 @@ func progressBar(width int, ratio float64) string {
 	return aqua.Render(fill) + edge.Render(strings.Repeat("─", width-(steps+7)/8))
 }
 
-// Both pickers reserve three header lines, two footer lines, a path,
-// toolbar, column headings and action bar. Extra space is optional.
+// Both lists use the same row budget for drawing, paging and hit testing.
+// listFrame can trade spacing and headings for a two-line selection preview.
 func (m *model) rows() int {
 	n := m.height - 9
 	if m.height >= 20 {
@@ -99,13 +99,19 @@ func (m *model) rows() int {
 	return max(1, n)
 }
 
-func (m *model) listFrame(path, tools line, rows []line, actions line) []line {
+func (m *model) listFrame(path, tools line, rows []line, actions line, preview bool) []line {
 	lines := []line{path, tools}
-	if m.height >= 20 {
+	// Reserve the same space for every selection in the visible range.
+	// Otherwise a long name could move the row between two mouse clicks.
+	if preview && m.height < 20 {
+		rows = rows[1:] // trade the column headings for the second name line
+	} else if !preview && m.height >= 20 {
 		lines = append(lines, line{})
 	}
 	lines = append(lines, rows...)
-	if m.height >= 20 {
+	if preview {
+		lines = append(lines, m.namePreview(m.span())...)
+	} else {
 		lines = append(lines, line{})
 	}
 	return append(lines, actions)
@@ -261,6 +267,9 @@ func (m *model) fileView(w, h int) []line {
 		primary = append(primary, button{"d", "下载"})
 	}
 	primary = append(primary, button{"c", copyLabel})
+	if selected && m.client.IsOAuth() {
+		primary = append(primary, button{"s", "分享"})
+	}
 	actions := toolbar(w, primary, []button{{"m", export}, {"a", importList}})
 	n := m.rows()
 	if !selected {
@@ -270,7 +279,7 @@ func (m *model) fileView(w, h int) []line {
 			hint = "没有匹配的文件"
 			action = buttons(w, button{"esc", "清除筛选"})
 		}
-		return m.listFrame(path, tools, place([]line{text(muted.Render(hint)), {}, action}, w, n+1), line{})
+		return m.listFrame(path, tools, place([]line{text(muted.Render(hint)), {}, action}, w, n+1), line{}, false)
 	}
 
 	const panelWidth = 32
@@ -278,28 +287,38 @@ func (m *model) fileView(w, h int) []line {
 	var info []line
 	if w >= 100 && n >= 12 {
 		lw -= panelWidth
-		info = m.details(panelWidth - 3)
+		info = m.details(panelWidth-3, n+1)
 	}
 	scroll := len(b.items) > n
 	if scroll {
 		lw--
 	}
-	dateFormat := ""
-	if lw >= 84 {
-		dateFormat = "2006-01-02 15:04"
-	} else if lw >= 66 {
-		dateFormat = "2006-01-02"
+	// Give names priority over metadata. Only inspect the visible window,
+	// even in very large folders.
+	widest := 0
+	for _, item := range b.items[b.top:min(b.top+n, len(b.items))] {
+		widest = max(widest, lipgloss.Width(clean(item.FileName)))
 	}
-	meta := ""
-	if lw >= 48 {
-		meta = "       大小"
+	const sizeWidth = 11
+	available := lw - 5 - widest
+	meta, dateFormat := "", ""
+	if lw >= 48 && available >= sizeWidth {
+		meta = spaces(sizeWidth-4) + "大小"
+		const date, timestamp = "2006-01-02", "2006-01-02 15:04"
+		dateSpace := available - sizeWidth - 3
+		switch {
+		case lw >= 84 && dateSpace >= len(timestamp):
+			dateFormat = timestamp
+		case lw >= 66 && dateSpace >= len(date):
+			dateFormat = date
+		}
+		if dateFormat != "" {
+			meta += "   " + fit("修改时间", len(dateFormat))
+		}
 	}
-	if dateFormat != "" {
-		meta += "   " + fit("修改时间", len(dateFormat))
-	}
-	header := "    " + fit("名称", lw-5-lipgloss.Width(meta)) + meta + " "
+	preview := info == nil && available < 0
 	rows := make([]line, 1, n+1)
-	rows[0] = text(soft.Render(header))
+	rows[0] = join(nameHeading(lw-1-lipgloss.Width(meta), !preview && info == nil), text(soft.Render(meta+" ")))
 	for j := 0; j < n; j++ {
 		i := b.top + j
 		var l line
@@ -311,7 +330,7 @@ func (m *model) fileView(w, h int) []line {
 				if item.IsDir() {
 					extra = "文件夹"
 				}
-				extra = spaces(11-lipgloss.Width(extra)) + extra
+				extra = spaces(sizeWidth-lipgloss.Width(extra)) + extra
 			}
 			if dateFormat != "" {
 				date := spaces(len(dateFormat))
@@ -340,10 +359,10 @@ func (m *model) fileView(w, h int) []line {
 			rows[i] = join(l, text(spaces(w-panelWidth-l.width())+divider), right)
 		}
 	}
-	return m.listFrame(path, tools, rows, actions)
+	return m.listFrame(path, tools, rows, actions, preview)
 }
 
-func (m *model) details(w int) []line {
+func (m *model) details(w, h int) []line {
 	f, _ := m.browser.selected()
 	kind, detail := "文件", size(f.Size)
 	switch {
@@ -356,25 +375,26 @@ func (m *model) details(w int) []line {
 	case isSubtitle(f.FileName):
 		kind = "≡ 字幕"
 	}
-	name := clean(f.FileName)
+	name := f.FileName
 	if !f.IsDir() {
 		if ext := filepath.Ext(name); len(ext) > 1 {
-			detail = cut(strings.ToUpper(ext[1:]), 10) + "  ·  " + detail
+			detail = cut(strings.ToUpper(clean(ext[1:])), 10) + "  ·  " + detail
 		}
 	}
-	lines := []line{text(soft.Render(fit(" "+kind+"详情", w))), {}, text(aqua.Render(detail))}
-	for _, part := range strings.Split(ansi.Hardwrap(fileLabel(name, 3*w-3), w, false), "\n") {
-		lines = append(lines, text(bold.Render(part)))
+	lines := []line{hot("f", soft.Render(fit(" "+kind+"详情", w-7)+"f 全名 "))}
+	if detail != "" {
+		lines = append(lines, text(aqua.Render(detail)))
 	}
+	var below []line
 	if t := f.ModTime(); !t.IsZero() {
-		lines = append(lines, text(muted.Render("修改于 "+t.Local().Format("2006-01-02 15:04"))))
+		below = append(below, text(muted.Render("修改于 "+t.Local().Format("2006-01-02 15:04"))))
 	}
-	lines = append(lines, line{}, rule(w))
+	below = append(below, line{}, rule(w))
 	player := playerNames[m.player]
 	if m.playerFile(m.player) == "" {
 		player += " · 未检测到"
 	}
-	lines = append(lines, hot("4", blue.Render("播放器   "+player+" ›")))
+	below = append(below, hot("4", blue.Render("播放器   "+player+" ›")))
 	state := "配置服务"
 	if m.server != nil {
 		state = "本机中转"
@@ -382,11 +402,14 @@ func (m *model) details(w int) []line {
 			state = "局域网中转"
 		}
 	}
-	lines = append(lines, hot("3", blue.Render("WebDAV   "+state+" ›")))
+	below = append(below, hot("3", blue.Render("WebDAV   "+state+" ›")))
 	if !f.IsDir() && isMedia(f.FileName) {
-		lines = append(lines, line{}, buttons(w, button{"p", "播放"}, button{"c", "复制地址"}))
+		below = append(below, line{}, buttons(w, button{"p", "播放"}, button{"c", "复制地址"}))
 	}
-	return lines
+	for _, part := range nameLines(name, w, h-len(lines)-len(below)) {
+		lines = append(lines, hot("f", bold.Render(part)))
+	}
+	return append(lines, below...)
 }
 
 func (m *model) localView(w, h int) []line {
@@ -410,23 +433,27 @@ func (m *model) localView(w, h int) []line {
 		if p.dir != "" {
 			actions = sides(actions, buttons(w, button{" ", "保存到此处"}), w)
 		}
-		tools = sides(tools, text(muted.Render("保存 "+cut(clean(p.item.FileName), w-tools.width()-6))), w)
+		tools = sides(tools, hot("saveName", muted.Render("保存 "+fileLabel(clean(p.item.FileName), w-tools.width()-6))), w)
 	}
 	n, lw := m.rows(), w
 	if len(p.entries) > n {
 		lw--
 	}
-	rows := []line{text(soft.Render(fit("    名称", lw)))}
+	rows := make([]line, 1, n+1)
+	preview := false
 	for j := 0; j < n; j++ {
 		i := p.top + j
 		var l line
 		if i < len(p.entries) {
 			e := p.entries[i]
-			l = fileRow(i, clean(e.Name()), "", i == p.cursor, e.IsDir(), lw)
+			name := clean(e.Name())
+			preview = preview || lipgloss.Width(name) > lw-5
+			l = fileRow(i, name, "", i == p.cursor, e.IsDir(), lw)
 		} else if i == 0 {
 			l = text(muted.Render("     没有更多可选项"))
 		}
 		rows = append(rows, join(l, track(j, n, p.top, len(p.entries))))
 	}
-	return m.listFrame(path, tools, rows, actions)
+	rows[0] = nameHeading(lw, !preview)
+	return m.listFrame(path, tools, rows, actions, preview)
 }

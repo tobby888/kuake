@@ -18,11 +18,15 @@ func registeredPlayerPath(raw string, names []string) string {
 		if !ok {
 			return ""
 		}
-	} else if i := strings.Index(strings.ToLower(raw), ".exe"); i >= 0 {
-		// Unquoted Open commands can contain spaces in the program name.
-		end := i + len(".exe")
-		if end < len(raw) && strings.ContainsRune(", \t", rune(raw[end])) {
-			raw = raw[:end]
+	} else {
+		// Find the end of an unquoted executable in the original string.
+		// Case conversion can change byte offsets in Unicode directory names.
+		const ext = ".exe"
+		for end, r := range raw {
+			if end >= len(ext) && strings.ContainsRune(", \t", r) && strings.EqualFold(raw[end-len(ext):end], ext) {
+				raw = raw[:end]
+				break
+			}
 		}
 	}
 	if strings.Contains(raw, "%") {
@@ -86,8 +90,16 @@ func windowsPlayer(id int, read func(key, value string) string) string {
 		return ""
 	}
 	for _, name := range names {
-		if file := lookup(current+`App Paths\`+name, "", "Path"); file != "" {
+		key := current + `App Paths\` + name
+		if file := lookup(key, ""); file != "" {
 			return file
+		}
+		// Path can contain several search directories. Only split this value,
+		// never a shell command or its arguments.
+		for _, path := range filepath.SplitList(read(key, "Path")) {
+			if file := registeredPlayerPath(path, names); file != "" {
+				return file
+			}
 		}
 	}
 	var products []string

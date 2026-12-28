@@ -21,8 +21,7 @@ func playbackView() *model {
 	m.client = quark.NewClient(nil, quark.Options{})
 	m.server = &server{Server: &http.Server{Addr: "127.0.0.1:8080"}}
 	m.server.speed = 6 << 20
-	m.player = infuse
-	m.playerPaths[m.player] = "/Applications/Infuse.app"
+	m.playerPaths[m.player] = playerNames[m.player]
 	m.browser = browser{loaded: true, trail: []folder{{"1", "影视"}, {"2", "周末放映室"}}}
 	for i := 1; i <= 100; i++ {
 		m.browser.all = append(m.browser.all, quark.FileItem{FID: fmt.Sprint(i), FileName: fmt.Sprintf("深海行记 · Ocean Stories S01E%02d [4K HDR].mkv", i), Size: 1487123456 + int64(i*13241101), UpdatedAt: 1777777777})
@@ -34,7 +33,7 @@ func playbackView() *model {
 func BenchmarkPlaybackView(b *testing.B) {
 	m := playbackView()
 	defer m.client.Close()
-	m.buffer = &videoBuffer{item: m.browser.items[0]}
+	m.buffer = &videoBuffer{item: m.browser.items[0], player: m.player}
 	m.buffer.total.Store(8 << 20)
 	m.buffer.cancel = func() {}
 	m.buffer.file, m.buffer.server = m.playerFile(m.player), m.server

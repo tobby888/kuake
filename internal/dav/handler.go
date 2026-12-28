@@ -58,6 +58,9 @@ func NewHandler(fs *FileSystem, opts ServerOptions) http.Handler {
 	if opts.DownloadMode == DownloadRedirect {
 		h = withDownloadRedirect(h, fs, logf)
 	}
+	if fs.client.IsOAuth() {
+		h = withOAuthGuard(h, fs, opts.DownloadMode)
+	}
 	if fs.readOnly {
 		h = withReadOnlyGuard(h)
 	}
@@ -73,14 +76,14 @@ func NewHandler(fs *FileSystem, opts ServerOptions) http.Handler {
 type streamStateKey struct{}
 
 type streamState struct {
-	header    http.Header
-	size      int64
-	ranges    []string
-	mediaSeek bool
-	infuse    bool
-	single    bool
-	partial   atomic.Bool
-	received  atomic.Bool
+	header        http.Header
+	size          int64
+	ranges        []string
+	mediaSeek     bool
+	rollingClient bool
+	single        bool
+	partial       atomic.Bool
+	received      atomic.Bool
 
 	mu      sync.Mutex
 	openErr error
@@ -233,7 +236,7 @@ func (w *deferredResponseWriter) Write(p []byte) (int, error) {
 		}
 		// A short first read can otherwise sit in net/http's output
 		// buffer until the next CDN packet or range arrives.
-		if w.state.single && (code == http.StatusPartialContent && w.state.mediaSeek || code == http.StatusOK && w.state.infuse) {
+		if w.state.single && (code == http.StatusPartialContent && w.state.mediaSeek || code == http.StatusOK && w.state.rollingClient) {
 			n, err := w.ResponseWriter.Write(p)
 			if err == nil {
 				_ = http.NewResponseController(w.ResponseWriter).Flush()
@@ -278,9 +281,8 @@ func withDownloadResponse(next http.Handler, logf func(string, ...any)) http.Han
 		}
 		r, spans := normalizeRanges(r)
 		st := &streamState{header: w.Header(), ranges: spans, mediaSeek: len(spans) > 0 && isMediaSeek(r)}
-		ua := strings.ToLower(r.UserAgent())
 		st.single = len(spans) == 0 || len(spans) == 1 && !strings.HasPrefix(spans[0], "-")
-		st.infuse = strings.Contains(ua, "infuse") || strings.Contains(ua, "firecore")
+		st.rollingClient = isRollingClient(r.UserAgent())
 		ctx := context.WithValue(r.Context(), streamStateKey{}, st)
 		dw := &deferredResponseWriter{ResponseWriter: w, state: st}
 		next.ServeHTTP(dw, r.WithContext(ctx))

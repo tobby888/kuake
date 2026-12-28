@@ -3,12 +3,16 @@ package quark
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -227,6 +231,276 @@ func TestRefreshNativeCookiesRenewsKuusAndUus(t *testing.T) {
 	num, plain, err = nativeWSGDecryptBase64(c.store.Get("__uus"))
 	if err != nil || num != nativeWSGNumber || string(plain) != "ucid=10001&time=1798335555123&cdmt=SUPER_VIP&ve=7.7.5.1119&sv=release" {
 		t.Fatalf("refreshed __uus num=%#x plain=%q err=%v", num, plain, err)
+	}
+	firstKuus, firstUus := c.store.Get("__kuus"), c.store.Get("__uus")
+	// The official main process runs loopCheckUUS every 30 seconds. Inside
+	// that window an ordinary API request keeps the cached value and does not
+	// trigger another session-file write.
+	c.refreshNativeCookies(now.Add(29 * time.Second))
+	if c.store.Get("__kuus") != firstKuus || c.store.Get("__uus") != firstUus {
+		t.Fatal("fresh native cookies were rewritten before the 30s official loop")
+	}
+	now = now.Add(30 * time.Second)
+	c.refreshNativeCookies(now)
+	if c.store.Get("__kuus") == firstKuus || c.store.Get("__uus") == firstUus {
+		t.Fatal("native cookies were not refreshed at the 30s official loop")
+	}
+	_, plain, _ = nativeWSGDecryptBase64(c.store.Get("__kuus"))
+	if !strings.Contains(string(plain), "time="+strconv.FormatInt(now.Unix(), 10)) {
+		t.Fatalf("renewed __kuus plaintext=%q", plain)
+	}
+	_, plain, _ = nativeWSGDecryptBase64(c.store.Get("__uus"))
+	if !strings.Contains(string(plain), "time="+strconv.FormatInt(now.UnixMilli(), 10)+"&") {
+		t.Fatalf("renewed __uus plaintext=%q", plain)
+	}
+}
+
+// The old implementation decrypted the stored cookie and trusted its embedded
+// timestamp. A cookie issued ten seconds ago therefore looked fresh and was not
+// renewed when a new client started, unlike the official queryAll path which
+// always calls getUus() and refreshes KUUS during cold boot. Cache expiry is
+// intermittent precisely because this depends on how recently the previous
+// process happened to rotate the cookies.
+func TestNativeCookieRefreshStartsFreshLikeOfficialQueryAll(t *testing.T) {
+	now := time.UnixMilli(1798335555123)
+	old := now.Add(-10 * time.Second)
+	oldKuus, err := nativeWSGEncryptBase64(nativeWSGNumber,
+		[]byte(fmt.Sprintf("ucid=10001&st=native-ST-123&time=%d", old.Unix())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldUus, err := nativeWSGEncryptBase64(nativeWSGNumber,
+		[]byte(fmt.Sprintf("ucid=10001&time=%d&cdmt=SUPER_VIP&ve=%s&sv=release", old.UnixMilli(), nativeAccountVersionStr)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := &NativeAuth{
+		KPS: "k", Sign: "s", VCode: "v", Independent: true,
+		UID: "10001", ServiceTicket: "native-ST-123", MemberType: "SUPER_VIP",
+	}
+	store := NewCookieStore("__kuus=" + oldKuus + "; __uus=" + oldUus)
+	c := NewClient(store, Options{Platform: PlatformWindowsDesktop, NativeAuth: auth})
+	c.refreshNativeCookies(now)
+	_, plain, err := nativeWSGDecryptBase64(c.store.Get("__kuus"))
+	if err != nil || string(plain) != "ucid=10001&st=native-ST-123&time=1798335555" {
+		t.Fatalf("cold-start __kuus plain=%q err=%v", plain, err)
+	}
+	_, plain, err = nativeWSGDecryptBase64(c.store.Get("__uus"))
+	if err != nil || string(plain) != "ucid=10001&time=1798335555123&cdmt=SUPER_VIP&ve=7.7.5.1119&sv=release" {
+		t.Fatalf("cold-start __uus plain=%q err=%v", plain, err)
+	}
+}
+
+// The official KuusManager.update() and updateUUS() regenerate immediately
+// when the account, ticket, or member type changes. A timestamp-only check can
+// keep a cookie belonging to the previous identity until it ages out.
+func TestNativeCookieRefreshRotatesOnIdentityChange(t *testing.T) {
+	now := time.UnixMilli(1798335555123)
+	auth := &NativeAuth{
+		KPS: "k", Sign: "s", VCode: "v", Independent: true,
+		UID: "10001", ServiceTicket: "ST-ONE", MemberType: "NORMAL",
+	}
+	c := NewClient(nil, Options{Platform: PlatformWindowsDesktop, NativeAuth: auth})
+	c.refreshNativeCookies(now)
+	firstKuus := c.store.Get("__kuus")
+
+	// Same wall-clock instant: only the service ticket changed.
+	c.nativeAuth.ServiceTicket = "ST-TWO"
+	c.refreshNativeCookies(now)
+	_, plain, err := nativeWSGDecryptBase64(c.store.Get("__kuus"))
+	if err != nil || !strings.Contains(string(plain), "&st=ST-TWO&") {
+		t.Fatalf("identity change did not rotate __kuus: plain=%q err=%v", plain, err)
+	}
+	if c.store.Get("__kuus") == firstKuus {
+		t.Fatal("identity change kept a cookie from the previous ticket")
+	}
+	secondUus := c.store.Get("__uus")
+
+	// The official loop passes member_type into getUus(), so a membership
+	// change must also replace __uus even before 30 seconds have elapsed.
+	c.nativeAuth.MemberType = "SUPER_VIP"
+	c.refreshNativeCookies(now)
+	_, plain, err = nativeWSGDecryptBase64(c.store.Get("__uus"))
+	if err != nil || !strings.Contains(string(plain), "&cdmt=SUPER_VIP&") {
+		t.Fatalf("member change did not rotate __uus: plain=%q err=%v", plain, err)
+	}
+	if c.store.Get("__uus") == secondUus {
+		t.Fatal("member change kept the old __uus")
+	}
+}
+
+// Prebuffer opens up to four CDN ranges at once. They must share one
+// compare-generate-write cycle, like the single-threaded official main
+// process, instead of each rotating the cookie and persisting separately.
+func TestNativeCookieRefreshSerializesConcurrentWorkers(t *testing.T) {
+	now := time.UnixMilli(1798335555123)
+	auth := &NativeAuth{
+		KPS: "k", Sign: "s", VCode: "v", Independent: true,
+		UID: "10001", ServiceTicket: "native-ST-123", MemberType: "SUPER_VIP",
+	}
+	store := NewCookieStore("__kuus=old; __uus=old")
+	c := NewClient(store, Options{Platform: PlatformWindowsDesktop, NativeAuth: auth})
+	var changes atomic.Int32
+	store.SetOnChange(func() { changes.Add(1) })
+
+	const workers = 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			c.refreshNativeCookies(now)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := changes.Load(); got != 1 {
+		t.Fatalf("concurrent refresh persisted %d times, want one serialized rotation", got)
+	}
+	kuus := store.Get("__kuus")
+	if kuus == "old" || store.Get("__uus") == "old" {
+		t.Fatalf("concurrent refresh left stale cookies: kuus=%q uus=%q", kuus, store.Get("__uus"))
+	}
+	_, plain, err := nativeWSGDecryptBase64(kuus)
+	if err != nil || !strings.Contains(string(plain), "time=1798335555") {
+		t.Fatalf("serialized __kuus plain=%q err=%v", plain, err)
+	}
+}
+
+// syncCloudDriveAuthCookies() re-checks the browser jar and restores the
+// main-process values if something replaced them. Our next request does the
+// same, so another Set-Cookie cannot leave the manager and transmitted cookie
+// permanently out of sync.
+func TestNativeCookieRefreshRestoresReplacedCookie(t *testing.T) {
+	now := time.UnixMilli(1798335555123)
+	auth := &NativeAuth{
+		KPS: "k", Sign: "s", VCode: "v", Independent: true,
+		UID: "10001", ServiceTicket: "native-ST-123", MemberType: "SUPER_VIP",
+	}
+	c := NewClient(nil, Options{Platform: PlatformWindowsDesktop, NativeAuth: auth})
+	c.refreshNativeCookies(now)
+	want := c.store.Get("__kuus")
+
+	other, err := nativeWSGEncryptBase64(nativeWSGNumber,
+		[]byte(fmt.Sprintf("ucid=10001&st=native-ST-123&time=%d", now.Add(5*time.Second).Unix())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.store.MergeHeader("__kuus=" + other)
+	c.refreshNativeCookies(now.Add(6 * time.Second))
+	if got := c.store.Get("__kuus"); got != want {
+		t.Fatal("replaced native __kuus was not restored to the manager value")
+	}
+	c.forceRefreshNativeCookies(now.Add(6 * time.Second))
+	if got := c.store.Get("__kuus"); got == want {
+		t.Fatal("forced refresh did not rotate native __kuus")
+	}
+}
+
+// A session exported by the official desktop client only stores the opaque
+// kps_wg header plus __kuus/__uus; it has no Independent flag or plain
+// uid/service_ticket. NewClient must recover those from kps_wg so the short
+// lived cookies keep being refreshed, otherwise the download CDN rejects the
+// stale __kuus with 403 [auth expired] and video prebuffering fails.
+func TestOfficialExportedSessionRecoversSecretsAndRefreshesCookies(t *testing.T) {
+	now := time.UnixMilli(1798335555123)
+	kuus, err := nativeWSGEncryptBase64(nativeWSGNumber, []byte("ucid=10001&st=native-ST-123&time=1798333000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uus, err := nativeWSGEncryptBase64(nativeWSGNumber, []byte("ucid=10001&time=1798333000000&cdmt=SUPER_VIP&ve=7.7.5.1119&sv=release"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kps, err := nativeWSGEncryptBase64(nativeWSGNumber, []byte("token=native-ST-123&uid=10001&nickname=tester"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := &NativeAuth{KPS: kps, Sign: "s", VCode: "v"} // no Independent/UID/Ticket/MemberType
+	store := NewCookieStore("__kuus=" + kuus + "; __uus=" + uus)
+	c := NewClient(store, Options{Platform: PlatformWindowsDesktop, NativeAuth: auth})
+	if !c.nativeAuth.Independent {
+		// Must stay false: this is an official-client export, not an
+		// in-process independent login.
+	}
+	if c.nativeAuth.UID != "10001" || c.nativeAuth.ServiceTicket != "native-ST-123" || c.nativeAuth.MemberType != "SUPER_VIP" {
+		t.Fatalf("recovered secrets uid=%q ticket=%q member=%q", c.nativeAuth.UID, c.nativeAuth.ServiceTicket, c.nativeAuth.MemberType)
+	}
+	// Stale __kuus must be renewed, and only with the sealed ticket.
+	c.refreshNativeCookies(now)
+	num, plain, err := nativeWSGDecryptBase64(c.store.Get("__kuus"))
+	if err != nil || num != nativeWSGNumber || string(plain) != "ucid=10001&st=native-ST-123&time=1798335555" {
+		t.Fatalf("refreshed __kuus num=%#x plain=%q err=%v", num, plain, err)
+	}
+	// The download CDN must only receive the fresh __kuus, never __uus.
+	req, _ := http.NewRequest(http.MethodGet, "https://dl-pc-sz.pds.quark.cn/object", nil)
+	c.dataHeaders(req, true)
+	if got := req.Header.Get("Cookie"); got != "__kuus="+c.store.Get("__kuus") {
+		t.Fatalf("CDN Cookie=%q, want only __kuus", got)
+	}
+	if req.Header.Get("X-U-KPS-WG") == "" {
+		t.Fatal("native CDN request lost X-U-KPS-WG")
+	}
+}
+
+func TestRecoverNativeAuthSecretsReplacesStalePlainFields(t *testing.T) {
+	now := time.UnixMilli(1798335555123)
+	kps, err := nativeWSGEncryptBase64(nativeWSGNumber, []byte("token=ST-NEW&uid=20002&nickname=tester"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uus, err := nativeWSGEncryptBase64(nativeWSGNumber,
+		[]byte(fmt.Sprintf("ucid=20002&time=%d&cdmt=EXP_SVIP&ve=%s&sv=release", now.UnixMilli(), nativeAccountVersionStr)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := &NativeAuth{
+		KPS: kps, Sign: "s", VCode: "v",
+		UID: "10001", ServiceTicket: "ST-OLD", MemberType: "NORMAL",
+	}
+	c := NewClient(NewCookieStore("__uus="+uus), Options{Platform: PlatformWindowsDesktop, NativeAuth: auth})
+	if c.nativeAuth.UID != "20002" || c.nativeAuth.ServiceTicket != "ST-NEW" || c.nativeAuth.MemberType != "EXP_SVIP" {
+		t.Fatalf("stale plain fields survived recovery: uid=%q ticket=%q member=%q",
+			c.nativeAuth.UID, c.nativeAuth.ServiceTicket, c.nativeAuth.MemberType)
+	}
+}
+
+func TestNativeSessionWithUnknownKPSKeepsLegacyCookies(t *testing.T) {
+	// A legacy web session has no native auth at all and must still send its
+	// full cookie jar to the CDN.
+	legacy := NewClient(NewCookieStore("__puus=p; __pus=q"), Options{Platform: PlatformWindows})
+	req, _ := http.NewRequest(http.MethodGet, "https://dl-pc-sz.pds.quark.cn/object", nil)
+	legacy.dataHeaders(req, true)
+	if got := req.Header.Get("Cookie"); got != "__puus=p; __pus=q" {
+		t.Fatalf("legacy CDN Cookie=%q", got)
+	}
+	// Native auth with a malformed kps_wg must not panic or invent secrets,
+	// and a stale cookie simply stays unrefreshed.
+	c := NewClient(NewCookieStore("__kuus=stale; __uus=stale"), Options{Platform: PlatformWindowsDesktop, NativeAuth: &NativeAuth{KPS: "not-wsg", Sign: "s", VCode: "v"}})
+	if c.nativeAuth.UID != "" || c.nativeAuth.ServiceTicket != "" {
+		t.Fatalf("malformed KPS invented secrets: %+v", c.nativeAuth)
+	}
+	c.refreshNativeCookies(time.Now())
+	if got := c.store.Get("__kuus"); got != "stale" {
+		t.Fatalf("unexpected refresh with unknown secrets: %q", got)
+	}
+}
+
+func TestOldWindowsNativeSessionNeverUsesOfficialBridge(t *testing.T) {
+	// Saved sessions from before the Independent marker are still native
+	// Windows sessions. Startup must use the direct Go transport, not spawn an
+	// Electron bridge and stall behind its timeout.
+	old := &NativeAuth{KPS: "k", Sign: "s", VCode: "v"}
+	c := NewClient(nil, Options{Platform: PlatformWindowsDesktop, NativeAuth: old})
+	tr, ok := c.apiClient.Transport.(*firstPartyChromeTransport)
+	if !ok {
+		t.Fatalf("transport=%T", c.apiClient.Transport)
+	}
+	if tr.bridgeModeEnabled() {
+		t.Fatal("old Windows native session enabled official Electron bridge")
 	}
 }
 

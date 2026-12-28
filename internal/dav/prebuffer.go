@@ -92,7 +92,7 @@ func (fs *FileSystem) expireVideo(b *videoBuffer) {
 	fs.clearVideoLocked()
 }
 
-// Prebuffer waits for the startup prefix before the TUI launches Infuse.
+// Prebuffer waits for the startup prefix before the TUI launches a player.
 // The target size is unknown (zero) until the header has been parsed.
 func (fs *FileSystem) Prebuffer(ctx context.Context, item quark.FileItem, progress func(done, total int64)) error {
 	if item.Size <= 0 {
@@ -169,7 +169,9 @@ func (fs *FileSystem) videoFor(ctx context.Context, item quark.FileItem, off int
 	b := &videoBuffer{
 		item: item, client: fs.client, dir: fs.tempDir, ctx: ctx, cancel: cancel, anchor: off,
 		head: make(chan struct{}), done: make(chan struct{}),
-		chunks: map[int64]*videoChunk{0: first},
+		// Include the header worker so Close cannot return while it is
+		// still creating its temporary file.
+		chunks: map[int64]*videoChunk{0: first}, active: 1,
 	}
 	first.buffer = b
 	fs.video = b
@@ -205,7 +207,12 @@ func minuteBytes(size int64, seconds float64) int64 {
 
 func (b *videoBuffer) fill(first *videoChunk) error {
 	n := min(b.item.Size, videoHead)
-	if err := b.download(b.ctx, 0, n, first); err != nil {
+	err := b.download(b.ctx, 0, n, first)
+	b.mu.Lock()
+	b.active--
+	b.notifyLocked()
+	b.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	// Most container headers fit in the first 32 KiB. Keep the full
@@ -243,7 +250,7 @@ func (b *videoBuffer) fill(first *videoChunk) error {
 	b.mu.Unlock()
 
 	// Wait for completed chunks in order. A seek can supersede the initial
-	// target while Infuse is still opening the first connection.
+	// target while the player is still opening the first connection.
 	for pos := start; pos < end; {
 		b.mu.Lock()
 		if b.anchor != start || b.closed {

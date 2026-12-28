@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -48,12 +49,25 @@ type serverStopped struct{ server *server }
 func (s *server) Close() error {
 	s.playlistMu.Lock()
 	s.stopped = true
-	for _, p := range s.playlists {
-		removeOwnedFile(p.name, p.info)
+	// Windows players can briefly hold a playlist without delete sharing.
+	// Bound the wait across all lists and recheck ownership on each pass.
+	var err error
+	for attempt := 0; len(s.playlists) > 0; attempt++ {
+		for key, p := range s.playlists {
+			if removeErr := removeOwnedFile(p.name, p.info); removeErr == nil {
+				delete(s.playlists, key)
+			} else if runtime.GOOS != "windows" || attempt == 4 {
+				err = errors.Join(err, removeErr)
+				delete(s.playlists, key)
+			}
+		}
+		if len(s.playlists) > 0 {
+			time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+		}
 	}
 	s.playlists = nil
 	s.playlistMu.Unlock()
-	err := s.Server.Close()
+	err = errors.Join(err, s.Server.Close())
 	if s.fs != nil {
 		err = errors.Join(err, s.fs.Close())
 	}
@@ -110,6 +124,17 @@ func startServer(c *quark.Client, cfg settings) (*server, tea.Cmd, error) {
 	}, nil
 }
 
+func (m *model) stopService() error {
+	err := m.server.Close()
+	m.server = nil
+	if err != nil {
+		m.say("停止 WebDAV 时出错，"+reason(err), true)
+	} else {
+		m.say("已停止 WebDAV", false)
+	}
+	return err
+}
+
 func (m *model) serviceKey(key string) tea.Cmd {
 	if m.server != nil {
 		switch key {
@@ -118,9 +143,7 @@ func (m *model) serviceKey(key string) tea.Cmd {
 		case "enter":
 			return m.goTo(players)
 		case "s":
-			_ = m.server.Close()
-			m.server = nil
-			m.say("已停止 WebDAV", false)
+			m.stopService()
 		}
 		return nil
 	}

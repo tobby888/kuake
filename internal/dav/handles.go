@@ -168,11 +168,11 @@ func (f *remoteFile) Read(p []byte) (int, error) {
 			tail := f.pos > 0 && f.info.Size()-f.pos <= 4<<20
 			playback := f.state.single && !tail && f.limit-f.pos >= videoHead
 			off := int64(-1)
-			if playback && f.state.infuse {
+			if playback && f.state.rollingClient {
 				off = f.pos
 			}
 			f.fromHead = f.pos == 0
-			// The server owns the cache across Infuse reconnects.
+			// The server owns the cache across player reconnects.
 			f.video, _ = f.fs.videoFor(context.Background(), f.info.item, off, false)
 			if f.video != nil && playback {
 				f.stream = f.video.beginStream()
@@ -386,12 +386,21 @@ func (h *uploadHandle) commit() error {
 			break
 		}
 	}
+	// The destination may have appeared while staging the request body.
+	// OAuth cannot delete the backup, so never rename the original.
+	if existing != nil && fs.client.IsOAuth() {
+		return denyOAuthWrite(h.ctx)
+	}
 	if existing != nil && existing.IsDir() {
 		return fmt.Errorf("cannot overwrite folder %q with a file", h.path)
 	}
 	if existing == nil {
 		_, upErr := fs.client.UploadStagedFile(h.ctx, h.parentFID, h.name, h.localPath, h.digest)
 		if upErr != nil {
+			if fs.client.IsOAuth() {
+				fs.client.InvalidateCache()
+				return upErr
+			}
 			return h.cleanupFailedUpload(upErr, "")
 		}
 		fs.client.InvalidateCache()
@@ -518,6 +527,9 @@ func (fs *FileSystem) OpenFile(ctx context.Context, name string, flag int, perm 
 			state.setOpenError(mapped)
 		}
 		return nil, mapped
+	}
+	if isWrite && fs.client.IsOAuth() {
+		return nil, denyOAuthWrite(ctx)
 	}
 	if info.IsDir() {
 		if isWrite {

@@ -41,11 +41,15 @@ const (
 
 // Options configures a Client. The zero value uses Quark's production hosts.
 // Base URL overrides exist for tests and compatible private gateways; never
-// point them at a host you do not trust, because API requests carry cookies.
+// point them at a host you do not trust, because requests carry credentials.
 type Options struct {
 	DriveBaseURL string
 	AuthBaseURL  string
 	PanBaseURL   string
+	// OpenBaseURL overrides the official OAuth and Open API host for tests.
+	OpenBaseURL string
+	// OAuth restores a browser authorization without using desktop cookies.
+	OAuth *OAuthSession
 	// UserAgent overrides the desktop User-Agent for Drive API and CDN
 	// requests. Leave empty for the platform default (DefaultMacUserAgent on
 	// macOS, DefaultWindowsDesktopUserAgent on Windows, DefaultUserAgent
@@ -95,6 +99,11 @@ type Client struct {
 	loginClient *http.Client
 	dataClient  *http.Client
 	nativeAuth  NativeAuth
+	// nativeCookies mirrors the official main process's in-memory __kuus /
+	// __uus refresh state. Values and update clocks are kept together so
+	// concurrent playback workers never compare or rotate stale snapshots.
+	nativeCookies nativeCookieState
+	oauth         *oauthState
 	// nativeDevice is the stable, non-secret device identity used in
 	// client_info for the independent native account protocol.
 	nativeDevice nativeAccountDevice
@@ -119,8 +128,22 @@ type dirCacheEntry struct {
 	loaded time.Time
 }
 
-// NewClient builds a client around a cookie store. store may be nil.
+// NewClient restores an OAuth session or builds a client around a cookie store.
 func NewClient(store *CookieStore, opts Options) *Client {
+	if opts.OAuth != nil {
+		return NewOAuthClient(opts)
+	}
+	return newClient(store, opts, false)
+}
+
+// NewOAuthClient prepares a fresh browser login or restores opts.OAuth.
+// Do not discover desktop device IDs or initialize a renderer for this path.
+func NewOAuthClient(opts Options) *Client {
+	opts.NativeAuth = nil
+	return newClient(nil, opts, true)
+}
+
+func newClient(store *CookieStore, opts Options, oauth bool) *Client {
 	if store == nil {
 		store = NewCookieStore("")
 	}
@@ -130,13 +153,19 @@ func NewClient(store *CookieStore, opts Options) *Client {
 	if opts.AuthBaseURL == "" {
 		opts.AuthBaseURL = DefaultAuthBase
 	}
+	if opts.OpenBaseURL == "" {
+		opts.OpenBaseURL = DefaultOpenBase
+	}
 	if opts.PanBaseURL == "" {
 		opts.PanBaseURL = DefaultPanBase
 	}
 	if opts.NativeAccountBaseURL == "" {
 		opts.NativeAccountBaseURL = DefaultNativeAccountBase
 	}
-	profile := newDesktopProfile(opts.Platform)
+	var profile desktopProfile
+	if !oauth {
+		profile = newDesktopProfile(opts.Platform)
+	}
 	if model := strings.TrimSpace(opts.DeviceModel); model != "" {
 		profile.deviceName = model
 	}
@@ -177,7 +206,13 @@ func NewClient(store *CookieStore, opts Options) *Client {
 		dlCache:             make(map[string]downloadLink),
 		dlPending:           make(map[string]*downloadFlight),
 		downloadSegmentSize: opts.DownloadSegmentSize,
-		nativeDevice:        newNativeAccountDevice(),
+	}
+	if !oauth {
+		c.nativeDevice = newNativeAccountDevice()
+	}
+	if opts.OAuth != nil {
+		c.oauth = &oauthState{session: *opts.OAuth}
+		c.opts.OAuth = nil
 	}
 	if opts.NativeAuth.Complete() {
 		c.nativeAuth = *opts.NativeAuth
@@ -198,6 +233,11 @@ func NewClient(store *CookieStore, opts Options) *Client {
 		if c.nativeAuth.Machine != "" {
 			c.nativeDevice.Machine = c.nativeAuth.Machine
 		}
+		// Sessions exported from the official desktop client contain only the
+		// opaque kps_wg header; recover the uid/service_ticket sealed inside it
+		// so short-lived __kuus/__uus cookies can still be refreshed. Without
+		// this the CDN rejects stale cookies with 403 [auth expired].
+		c.recoverNativeAuthSecrets()
 	}
 	// Production desktop first-party JSON requests go through the official
 	// renderer browser bridge when a native session is available, with a
@@ -219,7 +259,13 @@ func NewClient(store *CookieStore, opts Options) *Client {
 			// legacy/public sessions keep the TLS-impersonation fallback.
 			// Sessions marked Independent were established without an installed
 			// client and must stay on the direct first-party transport.
-			if opts.NativeAuth == nil || !opts.NativeAuth.Independent {
+			// Windows native sessions now speak the complete renderer protocol
+			// directly (common params, device UTDID, live __kuus/__uus). Do not
+			// consult or launch the installed client for old Windows sessions
+			// that predate the Independent marker: doing so made TUI startup wait
+			// for an isolated Electron process and also failed under low-integrity
+			// terminals. The official bridge remains available for native macOS.
+			if (opts.NativeAuth == nil || !opts.NativeAuth.Independent) && profile.rendererPlatform != "windows" {
 				chromeRT.factory = newOfficialBrowserBridge
 			}
 		}
@@ -430,12 +476,34 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 // GETs and rate-limited calls, merges rotated cookies on every response, and
 // returns a validated business envelope.
 func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.Values, payload any) (*envelope, error) {
+	return c.doJSONMode(ctx, method, endpoint, query, payload, false)
+}
+
+// doJSONWSG is doJSON for the official renderer's WSG-wrapped endpoints. The
+// JSON body is AES-128-CBC encrypted and sent as a base64 string with
+// X-U-Content-Encoding: wg. Responses carrying the same header are decrypted
+// before the envelope is parsed.
+func (c *Client) doJSONWSG(ctx context.Context, method, endpoint string, query url.Values, payload any) (*envelope, error) {
+	return c.doJSONMode(ctx, method, endpoint, query, payload, true)
+}
+
+func (c *Client) doJSONMode(ctx context.Context, method, endpoint string, query url.Values, payload any, wsg bool) (*envelope, error) {
+	if c.IsOAuth() {
+		return nil, ErrOAuthUnsupported
+	}
 	var bodyBytes []byte
 	var err error
 	if payload != nil {
 		bodyBytes, err = json.Marshal(payload)
 		if err != nil {
 			return nil, fmt.Errorf("marshal %s request: %w", endpoint, err)
+		}
+		if wsg {
+			encrypted, encErr := nativeWSGEncryptBase64(nativeWSGNumber, bodyBytes)
+			if encErr != nil {
+				return nil, fmt.Errorf("encrypt %s request: %w", endpoint, encErr)
+			}
+			bodyBytes = []byte(encrypted)
 		}
 	}
 	q := url.Values{}
@@ -470,6 +538,9 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 			return nil, fmt.Errorf("build %s request: %w", endpoint, err)
 		}
 		c.setAPIHeaders(req, len(bodyBytes) > 0)
+		if wsg && len(bodyBytes) > 0 {
+			req.Header.Set("X-U-Content-Encoding", "wg")
+		}
 		if cookie := c.store.Header(); cookie != "" {
 			req.Header.Set("Cookie", cookie)
 		}
@@ -529,9 +600,22 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 				return nil, fmt.Errorf("decode %s response: %w", endpoint, err)
 			}
 		}
+		if len(respBytes) > 0 && strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-U-Content-Encoding")), "wg") {
+			respBytes, err = decodeWSGResponse(respBytes)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt %s response: %w", endpoint, err)
+			}
+		}
 
 		if resp.StatusCode == http.StatusUnauthorized {
-			if !authRetried && changed && attempt+1 < maxAPIAttempts {
+			if !authRetried && attempt+1 < maxAPIAttempts && (changed || c.nativeAuth.UID != "" && c.nativeAuth.ServiceTicket != "") {
+				if !changed {
+					// The official main process rotates on its 30-second loop;
+					// a synchronous 401 can arrive just before that tick. Force
+					// one fresh native cookie instead of failing the request
+					// with a cookie the gateway has already rejected.
+					c.forceRefreshNativeCookies(time.Now())
+				}
 				authRetried = true
 				continue
 			}

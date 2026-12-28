@@ -616,8 +616,12 @@ func (c *Client) ExchangeTicket(ctx context.Context, ticket string) (AccountInfo
 	return account, nil
 }
 
-// ValidateSession performs a minimal drive request to verify the saved cookies.
+// ValidateSession verifies the saved credentials with their issuing service.
 func (c *Client) ValidateSession(ctx context.Context) error {
+	if c.IsOAuth() {
+		_, err := c.oauthAccountInfo(ctx)
+		return err
+	}
 	q := driveSortQuery(rootFID, 1, listPageSize, 1, "file_type:asc,updated_at:desc")
 	env, err := c.doJSON(ctx, http.MethodGet, "/1/clouddrive/file/sort", q, nil)
 	if err != nil {
@@ -645,8 +649,11 @@ func (c *Client) ValidateSession(ctx context.Context) error {
 	return nil
 }
 
-// AccountInfo fetches the public profile using the current cookies.
+// AccountInfo fetches the public profile for the current account.
 func (c *Client) AccountInfo(ctx context.Context) (AccountInfo, error) {
+	if c.IsOAuth() {
+		return c.oauthAccountInfo(ctx)
+	}
 	accountQuery := url.Values{
 		"fr":       {c.profile.accountFR},
 		"platform": {c.profile.accountPlatform},
