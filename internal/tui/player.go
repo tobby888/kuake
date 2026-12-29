@@ -128,6 +128,17 @@ func usesVideoCache(id int) bool {
 	return (runtime.GOOS == "windows" || id == infuse) && slices.Contains(localPlayers, id)
 }
 
+func (m *model) playCachedVideo(localPath string) tea.Cmd {
+	file := m.playerFile(m.player)
+	if m.scanning && file == "" {
+		m.say("正在检测播放器，请稍后再试", false)
+		return nil
+	}
+	// A pending WebDAV prebuffer must not launch another movie afterwards.
+	m.cancelBuffer()
+	return launchPlayer(m.player, file, localPath)
+}
+
 func (m *model) play(item quark.FileItem, addr string) tea.Cmd {
 	file := m.playerFile(m.player)
 	if m.scanning && file == "" {
@@ -193,6 +204,34 @@ func (m *model) finishBuffer(v bufferReady) tea.Cmd {
 	return launchPlayer(v.buffer.player, v.buffer.file, v.buffer.addr)
 }
 
+func infuseArgument(addr string) string {
+	// Launch Services opens a local document directly with the chosen app.
+	if filepath.IsAbs(addr) {
+		return addr
+	}
+	return "infuse://x-callback-url/play?" + url.Values{"url": {addr}}.Encode()
+}
+
+// Send a local document to the selected Mac app, including when the app
+// is already running. Standalone VLC/mpv executables still take a path.
+func macOpenCommand(id int, target, addr string) *exec.Cmd {
+	if id == infuse {
+		addr = infuseArgument(addr)
+	} else {
+		if runtime.GOOS != "darwin" || !filepath.IsAbs(addr) || !isVideo(addr) {
+			return nil
+		}
+		bundle := filepath.Join(filepath.Dir(target), "..", "..")
+		if macPlayerPath(id, bundle) != target {
+			return nil
+		}
+		target = bundle
+	}
+	cmd := exec.Command("/usr/bin/open", "-a", target, addr)
+	cmd.Env = childEnvironment()
+	return cmd
+}
+
 func launchPlayer(id int, file, addr string) tea.Cmd {
 	return func() tea.Msg {
 		if !slices.Contains(localPlayers, id) {
@@ -203,15 +242,16 @@ func launchPlayer(id int, file, addr string) tea.Cmd {
 			return notice{"找不到 " + playerNames[id] + "，请按 4 后用 r 检测或 e 指定程序", true}
 		}
 		var err error
-		if id == infuse {
-			cmd := exec.Command("/usr/bin/open", "-a", target, "infuse://x-callback-url/play?"+url.Values{"url": {addr}}.Encode())
-			cmd.Env = childEnvironment()
+		if cmd := macOpenCommand(id, target, addr); cmd != nil {
 			err = cmd.Run()
 		} else {
 			err = launch(target, addr)
 		}
 		if err != nil {
 			return notice{"播放器启动失败，请按 4 检查配置", true}
+		}
+		if filepath.IsAbs(addr) && isVideo(addr) {
+			return notice{"已用 " + playerNames[id] + " 打开本地缓存", false}
 		}
 		return notice{"已发送到 " + playerNames[id] + " · 开启认证时请在播放器内登录", false}
 	}

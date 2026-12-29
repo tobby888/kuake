@@ -13,7 +13,7 @@ func (m *model) span() int {
 	if m.width < 64 {
 		return max(0, m.width-2)
 	}
-	if m.page == files || m.picker != nil {
+	if m.page == files || m.page == caches || m.picker != nil {
 		return m.width - 4
 	}
 	return min(144, m.width-4)
@@ -60,11 +60,11 @@ func (m *model) layout() ([]line, int) {
 		rows = m.fullName.view(w, h)
 	case m.outgoing != nil:
 		rows = m.shareView(w, h)
-	case m.confirmQuit, m.oauthSizeLimit, m.field != noField, m.auth != nil, m.confirmingUpload():
+	case m.confirmQuit, m.oauthSizeLimit, m.cache.confirm != nil, m.field != noField, m.auth != nil, m.confirmingUpload():
 		rows = m.dialog(w, h)
 	default:
 		head, foot := m.header(w), m.footer(w)
-		if h < 20 && (m.page == files || m.picker != nil) {
+		if h < 20 && (m.page == files || m.page == caches || m.picker != nil) {
 			// Make room for the selection without losing any clickable rows.
 			head = head[:len(head)-1]
 		}
@@ -77,6 +77,9 @@ func (m *model) layout() ([]line, int) {
 			body = m.accountView(w, bh)
 		case m.page == files:
 			body = m.fileView(w, bh)
+			listEnd = h - len(foot)
+		case m.page == caches:
+			body = m.cacheView(w, bh)
 			listEnd = h - len(foot)
 		case m.page == service:
 			body = m.serviceView(w, bh)
@@ -136,17 +139,21 @@ func (m *model) header(w int) []line {
 	}
 
 	var tabs line
-	for i, label := range []string{"账号", "文件", "服务", "播放器", "转存"} {
+	for i, label := range [pageCount]string{"账号", "文件", "服务", "播放器", "转存", "缓存"} {
 		key := strconv.Itoa(i + 1)
-		pad := " "
-		if w >= 54 {
-			pad = "  "
+		name := key + " " + label
+		switch {
+		case w >= 67:
+			name = "  " + name + "  "
+		case w >= 55:
+			name = " " + name + " "
+		case w < 44:
+			name = key + label
 		}
-		name := pad + key + " " + label + pad
 		style := muted
 		if m.page == page(i) {
 			style = badge
-			name = "›" + name[1:]
+			name = "›" + strings.TrimPrefix(name, " ")
 		}
 		if i != 0 {
 			tabs = join(tabs, text(" "))
@@ -156,12 +163,12 @@ func (m *model) header(w int) []line {
 	return []line{sides(brand, right, w), tabs, rule(w)}
 }
 
-func (m *model) showVideoCache() bool {
-	return m.server != nil && m.server.fs != nil && !m.options.DisablePrefetch && m.picker == nil && m.page != account
+func (m *model) showRollingCache() bool {
+	return m.server != nil && m.server.fs != nil && !m.options.DisablePrefetch && m.picker == nil && m.page != account && m.page != caches
 }
 
 func (m *model) playbackStatus(w int) line {
-	if m.server == nil || m.picker != nil || m.page == account {
+	if m.server == nil || m.picker != nil || m.page == account || m.page == caches {
 		return rule(w)
 	}
 	s := m.server
@@ -169,10 +176,10 @@ func (m *model) playbackStatus(w int) line {
 	if w >= 76 {
 		stats = join(stats, hot("3", muted.Render(fmt.Sprintf("   活跃请求 %d", s.active.Load()))))
 	}
-	if !m.showVideoCache() {
+	if !m.showRollingCache() {
 		return sides(stats, text(muted.Render("预取已关闭")), w)
 	}
-	cache := text(muted.Render("视频缓存  ") + bold.Render(size(s.fs.VideoCacheSize())))
+	cache := text(muted.Render("临时视频缓存  ") + bold.Render(size(s.fs.VideoCacheSize())))
 	clear := buttons(w, button{"b", "清除缓存"})
 	if stats.width()+cache.width()+clear.width()+6 <= w {
 		cache = join(stats, text(edge.Render("  │  ")), cache)
@@ -186,6 +193,7 @@ func (m *model) footer(w int) []line {
 		out = append(out, m.progress(w))
 	}
 	hint := "点击按钮或按对应快捷键"
+	shortHint := "点击按钮操作"
 	nav := join(hot("tab", blue.Render("Tab")+muted.Render(" 切页")), text("   "), hot("q", blue.Render("q")+muted.Render(" 退出")))
 	switch {
 	case m.picker != nil:
@@ -193,8 +201,19 @@ func (m *model) footer(w int) []line {
 		nav = line{}
 	case m.page == files:
 		hint = "↑↓ 选择   双击打开   / 筛选   v 仅视频"
+		shortHint = "↑↓ 选择  双击打开"
 		if m.browser.videosOnly {
 			hint = "↑↓ 选择   双击播放   Esc 清除筛选"
+		}
+		if item, ok := m.browser.selected(); ok && !item.IsDir() && isVideo(item.FileName) {
+			hint = "双击播放   z 本地缓存   d 下载   f 全名"
+			shortHint = "z 本地缓存  d 下载"
+		}
+	case m.page == caches:
+		hint = "双击本地播放   d 删除缓存   f 全名"
+		shortHint = "双击播放  d 删除"
+		if len(m.cache.items) == 0 {
+			hint = "本地缓存可离线播放"
 		}
 	case m.page == players:
 		hint = "点击播放器或用 ← → 切换"
@@ -207,10 +226,7 @@ func (m *model) footer(w int) []line {
 		}
 	}
 	if w-nav.width() < lipgloss.Width(hint)+2 {
-		hint = "点击按钮操作"
-		if m.page == files {
-			hint = "↑↓ 选择  双击打开"
-		}
+		hint = shortHint
 	}
 	msg := text(muted.Render(hint))
 	if m.notice != "" {

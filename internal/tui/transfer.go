@@ -195,10 +195,18 @@ func (s *meter) updateSpeed(now time.Time) {
 	}
 }
 
+type transferKind int
+
+const (
+	transferDownload transferKind = iota
+	transferUpload
+	transferCache
+)
+
 type transfer struct {
 	meter
 	item          quark.FileItem
-	upload        bool
+	kind          transferKind
 	parent, local string
 	cancel        context.CancelFunc
 	done          chan struct{}
@@ -218,21 +226,32 @@ func (m *model) startTransfer() tea.Cmd {
 		m.say("文件名无法安全地用于传输", true)
 		return nil
 	}
+	t := &transfer{item: p.item, local: filepath.Join(p.dir, name), parent: folderID(m.browser.trail)}
+	if p.upload {
+		t.kind = transferUpload
+	}
+	m.picker, m.localDir = nil, p.dir
+	return m.runTransfer(t)
+}
+
+func (m *model) runTransfer(t *transfer) tea.Cmd {
 	ctx, cancel := context.WithCancel(m.ctx)
-	t := &transfer{item: p.item, upload: p.upload, local: filepath.Join(p.dir, name),
-		parent: folderID(m.browser.trail), cancel: cancel, done: make(chan struct{})}
+	t.cancel, t.done = cancel, make(chan struct{})
 	m.startMeter(&t.meter)
-	m.picker, m.job, m.localDir = nil, t, p.dir
+	m.job = t
 	m.say("", false)
 	result := make(chan doneMsg, 1)
-	c := m.client
+	c, session := m.client, m.session
 	go func() {
 		defer close(t.done)
 		defer cancel()
 		var err error
-		if t.upload {
+		switch t.kind {
+		case transferUpload:
 			err = t.send(ctx, c)
-		} else {
+		case transferCache:
+			err = newCacheStore(session).save(ctx, c, t)
+		default:
 			err = t.download(ctx, c)
 		}
 		result <- doneMsg{t, err}
@@ -259,15 +278,18 @@ func (m *model) finishTransfer(v doneMsg) tea.Cmd {
 		return nil
 	}
 	m.job = nil
+	if t.kind == transferCache {
+		return m.finishCache(t, v.err)
+	}
 	if v.err != nil {
-		if t.upload {
+		if t.kind == transferUpload {
 			m.say(reason(v.err), true)
 		} else {
 			m.downloadFailed("", v.err)
 		}
 		return nil
 	}
-	if !t.upload {
+	if t.kind == transferDownload {
 		m.say("已下载到 "+t.local, false)
 		return nil
 	}

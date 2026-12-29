@@ -25,6 +25,8 @@ const (
 	service
 	players
 	links
+	caches
+	pageCount
 )
 
 type field int
@@ -72,6 +74,7 @@ type model struct {
 	persistence *sessionWriter
 
 	browser                browser
+	cache                  cacheBrowser
 	picker                 *picker
 	fullName               *nameDialog
 	outgoing               *shareDialog
@@ -154,12 +157,13 @@ func (m *model) nextTick() tea.Cmd {
 }
 
 func (m *model) Init() tea.Cmd {
+	cache := m.loadCache("")
 	if os.Getenv("QUARK_COOKIE") == "" {
 		if _, err := os.Stat(m.session); errors.Is(err, os.ErrNotExist) {
-			return tea.Batch(m.nextTick(), m.scanPlayers())
+			return tea.Batch(m.nextTick(), m.scanPlayers(), cache)
 		}
 	}
-	return tea.Batch(m.nextTick(), m.scanPlayers(), m.beginLogin(savedSession, ""))
+	return tea.Batch(m.nextTick(), m.scanPlayers(), cache, m.beginLogin(savedSession, ""))
 }
 
 func (m *model) say(text string, failed bool) {
@@ -341,6 +345,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyDetection(v)
 	case listMsg:
 		m.handleList(v)
+	case cacheListMsg:
+		m.handleCacheList(v)
 	case localMsg:
 		m.handleLocal(v)
 	case doneMsg:
@@ -400,6 +406,9 @@ func (m *model) activate(key string) tea.Cmd {
 	if m.outgoing != nil {
 		return m.shareKey(key)
 	}
+	if m.cache.confirm != nil {
+		return m.confirmCacheRemoval(key)
+	}
 	if m.confirmQuit {
 		if key == "y" || key == "Y" {
 			return tea.Quit
@@ -450,24 +459,23 @@ func (m *model) activate(key string) tea.Cmd {
 		return m.pickerKey(key)
 	}
 	switch key {
-	case "1", "2", "3", "4", "5":
+	case "1", "2", "3", "4", "5", "6":
 		return m.goTo(page(key[0] - '1'))
 	case "tab", "shift+tab":
-		if m.client == nil {
-			if m.page == account {
-				return m.goTo(players)
-			}
-			return m.goTo(account)
-		}
+		step := page(1)
 		if key == "shift+tab" {
-			return m.goTo((m.page + 4) % 5)
+			step = pageCount - 1
 		}
-		return m.goTo((m.page + 1) % 5)
+		next := (m.page + step) % pageCount
+		for m.client == nil && next.requiresLogin() {
+			next = (next + step) % pageCount
+		}
+		return m.goTo(next)
 	case "b":
-		if m.showVideoCache() {
+		if m.showRollingCache() {
 			m.cancelBuffer()
 			m.server.fs.ClearVideoCache()
-			m.say("已清除视频缓存", false)
+			m.say("已清除播放时的滚动缓存", false)
 		}
 		return nil
 	case "x":
@@ -486,6 +494,9 @@ func (m *model) activate(key string) tea.Cmd {
 	if m.page == players {
 		return m.playerKey(key)
 	}
+	if m.page == caches {
+		return m.cachePageKey(key)
+	}
 	if m.page == links {
 		if m.client == nil {
 			return m.goTo(account)
@@ -501,16 +512,23 @@ func (m *model) activate(key string) tea.Cmd {
 	return m.fileKey(key)
 }
 
+func (p page) requiresLogin() bool {
+	return p == files || p == service || p == links
+}
+
 func (m *model) goTo(p page) tea.Cmd {
 	m.listBody = ""
 	m.say("", false)
 	m.playAfterStart = ""
-	if m.client == nil && (p == files || p == service || p == links) {
+	if m.client == nil && p.requiresLogin() {
 		m.page = account
 		m.say("请先扫码、使用 OAuth 或导入 Cookie 登录", true)
 		return nil
 	}
 	m.page = p
+	if p == caches {
+		return m.loadCache("")
+	}
 	if p == files && !m.browser.loaded && m.browser.loading == nil {
 		return m.list(nil, false, "")
 	}

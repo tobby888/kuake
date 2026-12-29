@@ -17,6 +17,10 @@ func (m *model) selectedName() string {
 		}
 		return ""
 	}
+	if m.page == caches {
+		v, _ := m.cache.selected()
+		return v.name
+	}
 	if (m.page == files || m.page == service && m.playAfterStart != "") && m.browser.loading == nil {
 		if item, ok := m.browser.selected(); ok {
 			return item.FileName

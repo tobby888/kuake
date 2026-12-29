@@ -260,6 +260,8 @@ func (m *model) fileKey(key string) tea.Cmd {
 		return m.edit(mkdir, "")
 	case "u":
 		return m.chooseLocal(true, quark.FileItem{})
+	case "z":
+		return m.cacheVideo(item)
 	case "s":
 		if !m.client.IsOAuth() {
 			m.say("创建分享链接需官方 OAuth，请按 1 再按 o 登录", true)
@@ -293,6 +295,11 @@ func (m *model) fileKey(key string) tea.Cmd {
 			}
 			m.say("请选择音频或视频文件", true)
 			return nil
+		}
+		if key != "c" && isVideo(item.FileName) {
+			if i := m.cache.find(cacheKey(item)); i >= 0 {
+				return m.playCacheEntry(m.cache.items[i])
+			}
 		}
 		if m.server == nil {
 			switch {

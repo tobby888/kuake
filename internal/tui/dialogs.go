@@ -23,6 +23,16 @@ func (m *model) dialog(w, h int) []line {
 		title = "退出 QuarkDAV？"
 		body = []line{{}, text(warn.Render("将停止服务并取消正在进行的传输。")), {},
 			buttons(cw, button{"esc", "返回"}, button{"y", "确认退出"}), {}}
+	case m.cache.confirm != nil:
+		v := m.cache.confirm
+		title = "删除本地缓存？"
+		body = []line{{}}
+		for _, part := range nameLines(v.name, cw, h-9) {
+			body = append(body, text(bold.Render(part)))
+		}
+		body = append(body, text(muted.Render(size(v.size)+"  ·  "+v.saved.Local().Format("2006-01-02 15:04"))), line{},
+			text("仅删除本地缓存，云端原件会保留。"), line{},
+			buttons(cw, button{"esc", "取消"}, button{"y", "确认删除"}), line{})
 	case m.oauthSizeLimit:
 		title = "官方 OAuth 下载受限（23018）"
 		body = []line{{}, text(warn.Render("文件大小超过当前通道的下载限制。")),
@@ -65,7 +75,11 @@ func (m *model) dialog(w, h int) []line {
 			buttons(cw, button{"esc", "取消登录"}), {}}
 	case m.auth != nil:
 		title = "登录夸克网盘"
-		body = []line{{}, text(aqua.Render(clean(m.auth.status))), {}, buttons(cw, button{"esc", "取消登录"}), {}}
+		actions := []button{{"esc", "取消登录"}}
+		if m.auth.kind == savedSession {
+			actions = append(actions, button{"6", "本地缓存"})
+		}
+		body = []line{{}, text(aqua.Render(clean(m.auth.status))), {}, buttons(cw, actions...), {}}
 	case m.confirmingUpload():
 		p := m.picker
 		title = "确认上传"

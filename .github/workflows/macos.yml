@@ -1,0 +1,46 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.go'
+      - go.mod
+      - go.sum
+      - .github/workflows/macos.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+      - name: Run tests on macOS
+        run: go test ./... -count=1
+      - name: Build and check universal binary
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          for arch in arm64 amd64; do
+            GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "quarkdav-$arch" ./cmd/quarkdav
+          done
+          lipo -create quarkdav-arm64 quarkdav-amd64 -output quarkdav
+          lipo quarkdav -verify_arch arm64 x86_64
+          codesign --force --sign - quarkdav
+          codesign --verify --strict --all-architectures quarkdav
+          ./quarkdav version
+          tar -czf quarkdav-macos-universal.tar.gz quarkdav
+      - uses: actions/upload-artifact@v7
+        with:
+          path: quarkdav-macos-universal.tar.gz
+          archive: false
+          if-no-files-found: error

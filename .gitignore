@@ -10,5 +10,6 @@
 # Credentials and login artifacts
 session.json
 *.session.json
+*.video-cache/
 login-qr.png
 .env

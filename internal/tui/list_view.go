@@ -33,7 +33,10 @@ func (m *model) progress(w int) line {
 	}
 	t := m.job
 	label := "下载"
-	if t.upload {
+	switch t.kind {
+	case transferCache:
+		label = "本地缓存"
+	case transferUpload:
 		label = "上传"
 		if t.bytes.Load() == 0 {
 			label = "校验"
@@ -86,7 +89,7 @@ func progressBar(width int, ratio float64) string {
 	return aqua.Render(fill) + edge.Render(strings.Repeat("─", width-(steps+7)/8))
 }
 
-// Both lists use the same row budget for drawing, paging and hit testing.
+// All lists use the same row budget for drawing, paging and hit testing.
 // listFrame can trade spacing and headings for a two-line selection preview.
 func (m *model) rows() int {
 	n := m.height - 9
@@ -179,6 +182,30 @@ func counter(cursor, total int) line {
 	return text(muted.Render(fmt.Sprintf("  %d / %d", min(cursor+1, total), total)))
 }
 
+const sizeWidth = 11
+
+// Give titles priority over metadata. Keep column widths stable across
+// selections in the visible window, even when the list has a scrollbar.
+func listColumns(lw, widest int, dateLabel string) (meta, dateFormat string) {
+	available := lw - 5 - widest
+	if lw < 48 || available < sizeWidth {
+		return "", ""
+	}
+	meta = spaces(sizeWidth-4) + "大小"
+	const date, timestamp = "2006-01-02", "2006-01-02 15:04"
+	dateSpace := available - sizeWidth - 3
+	switch {
+	case lw >= 84 && dateSpace >= len(timestamp):
+		dateFormat = timestamp
+	case lw >= 66 && dateSpace >= len(date):
+		dateFormat = date
+	}
+	if dateFormat != "" {
+		meta += "   " + fit(dateLabel, len(dateFormat))
+	}
+	return meta, dateFormat
+}
+
 func (m *model) breadcrumbs(w int) line {
 	b := &m.browser
 	root := hot("crumb", blue.Render("我的网盘"))
@@ -242,11 +269,16 @@ func (m *model) fileView(w, h int) []line {
 	nav := []button{{"left", back}, {"/", "筛选"}, {"v", video}, {"r", "刷新"}}
 	tools := toolbar(w, nav, []button{{"n", folder}, {"u", "上传"}})
 	f, selected := b.selected()
+	videoSelected := selected && !f.IsDir() && isVideo(f.FileName)
+	cached := videoSelected && m.cache.find(cacheKey(f)) >= 0
 	open := "打开"
 	if selected && !f.IsDir() {
 		open = "下载"
 		if isMedia(f.FileName) {
 			open = "播放"
+			if cached {
+				open = "本地播放"
+			}
 			if w >= 70 {
 				open += " · " + playerNames[m.player]
 			}
@@ -263,6 +295,18 @@ func (m *model) fileView(w, h int) []line {
 		}
 	}
 	primary := []button{{"enter", open}}
+	if videoSelected {
+		label := "缓存到本地"
+		if w < 60 {
+			label = "缓存"
+		}
+		if cached {
+			label = "已缓存"
+		} else if m.job != nil && m.job.kind == transferCache && m.job.item.FID == f.FID {
+			label = "缓存中"
+		}
+		primary = append(primary, button{"z", label})
+	}
 	if selected && !f.IsDir() && isMedia(f.FileName) {
 		primary = append(primary, button{"d", "下载"})
 	}
@@ -299,24 +343,8 @@ func (m *model) fileView(w, h int) []line {
 	for _, item := range b.items[b.top:min(b.top+n, len(b.items))] {
 		widest = max(widest, lipgloss.Width(clean(item.FileName)))
 	}
-	const sizeWidth = 11
-	available := lw - 5 - widest
-	meta, dateFormat := "", ""
-	if lw >= 48 && available >= sizeWidth {
-		meta = spaces(sizeWidth-4) + "大小"
-		const date, timestamp = "2006-01-02", "2006-01-02 15:04"
-		dateSpace := available - sizeWidth - 3
-		switch {
-		case lw >= 84 && dateSpace >= len(timestamp):
-			dateFormat = timestamp
-		case lw >= 66 && dateSpace >= len(date):
-			dateFormat = date
-		}
-		if dateFormat != "" {
-			meta += "   " + fit("修改时间", len(dateFormat))
-		}
-	}
-	preview := info == nil && available < 0
+	meta, dateFormat := listColumns(lw, widest, "修改时间")
+	preview := info == nil && widest > lw-5
 	rows := make([]line, 1, n+1)
 	rows[0] = join(nameHeading(lw-1-lipgloss.Width(meta), !preview && info == nil), text(soft.Render(meta+" ")))
 	for j := 0; j < n; j++ {

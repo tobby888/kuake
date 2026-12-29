@@ -24,6 +24,7 @@ const (
 )
 
 type login struct {
+	kind            loginKind
 	cancel          context.CancelFunc
 	updates         chan authMsg
 	qr, status, png string
@@ -117,6 +118,9 @@ func (m *model) loginKey(key string) tea.Cmd {
 	if key == "esc" {
 		m.cancelLogin()
 		m.say("登录已取消", false)
+	} else if key == "6" && l.kind == savedSession {
+		m.cancelLogin()
+		return m.goTo(caches)
 	} else if key == "o" && l.qr != "" {
 		m.openQR()
 	} else if l.authURL != "" {
@@ -142,7 +146,7 @@ func (m *model) loginKey(key string) tea.Cmd {
 func (m *model) beginLogin(kind loginKind, raw string) tea.Cmd {
 	m.say("", false)
 	ctx, cancel := context.WithCancel(m.ctx)
-	l := &login{cancel: cancel, updates: make(chan authMsg), status: "正在校验登录会话…"}
+	l := &login{kind: kind, cancel: cancel, updates: make(chan authMsg), status: "正在校验登录会话…"}
 	if kind == scan {
 		l.status = "正在获取登录二维码…"
 	} else if kind == oauth {

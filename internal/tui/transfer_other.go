@@ -9,7 +9,7 @@ import (
 	"os"
 )
 
-func publishDownload(ctx context.Context, staged, target string) error {
+func publishByLink(ctx context.Context, staged, target string) error {
 	if err := os.Link(staged, target); err == nil || errors.Is(err, os.ErrExist) {
 		return err
 	}

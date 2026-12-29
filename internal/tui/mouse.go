@@ -24,6 +24,8 @@ func (m *model) ensureVisible() {
 	}
 	b := &m.browser
 	b.top = listTop(b.top, b.cursor, len(b.items), n)
+	c := &m.cache
+	c.top = listTop(c.top, c.cursor, len(c.items), n)
 }
 
 func listTop(top, cursor, total, rows int) int {
@@ -35,6 +37,8 @@ func (m *model) scroll(delta int) {
 	pos, top, count := &b.cursor, &b.top, len(b.items)
 	if p := m.picker; p != nil {
 		pos, top, count = &p.cursor, &p.top, len(p.entries)
+	} else if m.page == caches {
+		pos, top, count = &m.cache.cursor, &m.cache.top, len(m.cache.items)
 	}
 	if count > m.rows() {
 		delta *= 3
@@ -95,6 +99,8 @@ func (m *model) mouse(v tea.MouseMsg) tea.Cmd {
 		case "row", "track":
 			if m.picker != nil {
 				m.picker.cursor = h.index
+			} else if m.page == caches {
+				m.cache.cursor = h.index
 			} else {
 				m.browser.cursor = h.index
 			}
