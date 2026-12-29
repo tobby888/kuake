@@ -31,9 +31,12 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           for arch in arm64 amd64; do
-            GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "quarkdav-$arch" ./cmd/quarkdav
+            output="$RUNNER_TEMP/quarkdav-$arch"
+            GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$output" ./cmd/quarkdav
+            go version -m "$output" | grep -F "vcs.revision=$GITHUB_SHA"
+            go version -m "$output" | grep -F 'vcs.modified=false'
           done
-          lipo -create quarkdav-arm64 quarkdav-amd64 -output quarkdav
+          lipo -create "$RUNNER_TEMP/quarkdav-arm64" "$RUNNER_TEMP/quarkdav-amd64" -output quarkdav
           lipo quarkdav -verify_arch arm64 x86_64
           codesign --force --sign - quarkdav
           codesign --verify --strict --all-architectures quarkdav
