@@ -303,6 +303,7 @@ curl.exe -u alice:secret -X DELETE http://127.0.0.1:8080/docs/renamed.bin
 ### 读取与下载
 
 - `GET`、`HEAD`、`Range` 由 `x/net/webdav` 的 `ServeContent` 驱动 `DownloadReader`。未命中片头缓存的部分通过新的 Range 请求定位。
+- WebDAV 中转支持播放器在一次请求中读取多个字节区间。超过 200 段的请求返回 HTTP 416，避免误下整部视频。若构建时 Go 的兼容设置将区间数限制为 1，程序启动时会将本进程的 `httpservecontentmaxranges` 调整为 200，保留用户在 `GODEBUG` 中显式指定的值。
 - 下载逻辑按官方桌面客户端 **7.7.5.1119** 复现：默认 User-Agent 带融合窗口后缀 `quark-cloud-drive/2.5.40 Channel/pckk_other_ch`；`POST /1/clouddrive/file/download` 发送 `support_error_code: ["41060"]`；发送 `fids` 后取 `data[0].download_url`。实测不带该桌面后缀（例如普通 Chrome UA 或只有 `QuarkPC/7.7.5.1119`）请求 6 GB 文件会得到 HTTP 400 / `code=23018 download file size limit`，带后缀即返回链接。
 - CDN Range 请求携带账号 Cookie 和官方 `Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0`，使用闭区间 `Range: bytes=start-end`，只接受 200/206。实测不带 Cookie 的 CDN 请求返回 412（Tengine）。
 - 默认 4 MiB 一段。WebDAV 视频跳转到非零位置时，前 4 MiB 按每段最多 2 MiB 读取，可提前接收后两段数据，按顺序交给播放器。每段预读缓冲上限 1 MiB，每个视频流另外复用最多 1 MiB 空闲缓冲。快速跳转可能消耗少量未播放的流量。普通下载仍只预开下一段。中断时从首个未交付字节继续，打开和恢复共用每段 3 次尝试预算。除视频滚动缓存外，预取受请求区间限制，例如 `bytes=0-1` 仅向支持 Range 的 CDN 请求两个字节。

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,11 +71,36 @@ func NewHandler(fs *FileSystem, opts ServerOptions) http.Handler {
 	return withPrivatePeers(withAccessLog(h, logf))
 }
 
+const maxMediaRanges = 200
+
+// Some patched Go toolchains compile modules targeting pre-1.26 Go with a
+// one-range compatibility default. ServeContent then silently turns even a
+// two-part media probe into a full-file GET. Restore its bounded modern
+// default only for those builds, respecting an explicit operator setting.
+// A go.mod directive would break builds with older supported toolchains.
+func init() {
+	const key = "httpservecontentmaxranges="
+	env := os.Getenv("GODEBUG")
+	info, ok := debug.ReadBuildInfo()
+	if !ok || strings.Contains(","+env, ","+key) {
+		return
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "DefaultGODEBUG" && strings.Contains(","+setting.Value+",", ","+key+"1,") {
+			if env != "" {
+				env += ","
+			}
+			_ = os.Setenv("GODEBUG", env+key+strconv.Itoa(maxMediaRanges))
+			return
+		}
+	}
+}
+
+type streamStateKey struct{}
+
 // streamState is created per GET/HEAD request. FileSystem.OpenFile and
 // remoteFile.Read report upstream failures here so the middleware can replace
 // a not-yet-committed 200/206 response with a truthful error status.
-type streamStateKey struct{}
-
 type streamState struct {
 	header        http.Header
 	size          int64
@@ -99,6 +125,10 @@ func normalizeRanges(r *http.Request) (*http.Request, []string) {
 	unit, value, ok := strings.Cut(raw, "=")
 	if !ok || !strings.EqualFold(unit, "bytes") {
 		return r, nil
+	}
+	// Reject oversized lists with 416 instead of falling back to a download.
+	if strings.Count(value, ",") >= maxMediaRanges {
+		value = "-"
 	}
 	parts := strings.Split(value, ",")
 	spans := parts[:0]

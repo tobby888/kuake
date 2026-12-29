@@ -67,6 +67,7 @@ func TestLibraryProbesNeverOpenAStream(t *testing.T) {
 		{"Range", "bytes=20-10", http.StatusRequestedRangeNotSatisfiable},
 		{"Range", "bytes=-0", http.StatusRequestedRangeNotSatisfiable},
 		{"Range", "bytes=,", http.StatusRequestedRangeNotSatisfiable},
+		{"Range", "bytes=" + strings.Repeat("0-0,", 200) + "0-0", http.StatusRequestedRangeNotSatisfiable},
 	} {
 		req = e.req(t, http.MethodGet, "/无扩展名", nil, true)
 		req.Header.Set(probe.header, probe.value)
